@@ -4,7 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>工作台 - YYB Go</title>
-  <link rel="stylesheet" href="/static/css/platform.css?v=20261001-compact">
+  <link rel="stylesheet" href="/static/css/platform.css?v=20261109-ui">
+  <link rel="stylesheet" href="/static/css/skin-clean.css?v=20261103-skin">
+  <script>try{if(localStorage.getItem("yyb-skin")==="clean")document.documentElement.dataset.skin="clean"}catch(e){}</script>
   <style>
     :root {
       color-scheme: light;
@@ -275,6 +277,7 @@
     .account-search { flex:1 1 240px; }
     .account-maintenance .inline-actions { flex-direction:column; }
     .account-filters .input { min-height:40px; }
+    .account-maintenance summary { padding:0; line-height:40px; }
     #accountWorkspace, #callWorkspace { scroll-margin-top:80px; }
     .mobile-account-actions { display:none; }
     .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
@@ -324,7 +327,7 @@
       grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
       gap: 12px;
       align-content: start;
-      align-items: start;
+      align-items: stretch;
       min-height: 112px;
     }
 
@@ -342,6 +345,8 @@
       text-align: left;
       display: grid;
       grid-template-columns: 32px minmax(0, 1fr);
+      /* identity / lifecycle (takes the slack) / actions, so actions line up across a row */
+      grid-template-rows: auto minmax(0, 1fr) auto;
       gap: 10px;
       align-items: start;
       transition: background 180ms cubic-bezier(0.25, 1, 0.5, 1), border-color 180ms cubic-bezier(0.25, 1, 0.5, 1), box-shadow 180ms cubic-bezier(0.25, 1, 0.5, 1);
@@ -590,7 +595,7 @@
       display: grid;
       grid-template-columns: minmax(360px, 0.95fr) minmax(420px, 1.15fr) minmax(260px, 0.65fr);
       gap: 18px;
-      align-items: start;
+      align-items: stretch;
     }
 
     .panel-body {
@@ -680,29 +685,34 @@
     .test-command .field-note { display: block; margin-top: 8px; line-height: 1.6; }
 
     .account-tools {
-      display: flex;
-      flex-wrap: wrap;
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
       gap: 8px;
-      margin: 10px 0 14px;
     }
 
-    .account-tools .input { min-width: 180px; flex: 1 1 220px; }
-    .account-tools .btn { flex: 0 0 auto; }
+    .account-tools .input { grid-column: span 4; min-width: 0; }
+    .account-tools .btn { grid-column: span 3; }
+    .account-tools #saveRemarkBtn { grid-column: span 2; }
 
     .proxy-summary {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      margin: 0 0 14px;
-      padding: 12px 0;
+      padding-top: 14px;
       border-top: 1px solid var(--line);
-      border-bottom: 1px solid var(--line);
     }
+
+    .proxy-summary + .form-grid { padding-top: 14px; border-top: 1px solid var(--line); }
 
     .proxy-summary-copy { min-width: 0; }
     .proxy-summary-copy span { display: block; margin-bottom: 3px; color: var(--muted); font-size: 12px; }
     .proxy-summary-copy strong { display: block; overflow-wrap: anywhere; font-size: 13px; }
+    .proxy-summary-copy label { display: flex; align-items: center; gap: 7px; color: var(--ink); font-size: 13px; font-weight: 650; }
+    .proxy-summary-copy label input { margin: 0; accent-color: var(--platform-accent); }
+    .proxy-summary-copy .field-note { display: block; margin: 4px 0 0; line-height: 1.55; }
+    .proxy-summary-copy a { display: inline-block; margin-top: 4px; color: var(--platform-accent); font-size: 12px; font-weight: 600; text-decoration: none; }
+    .proxy-summary-copy a:hover { text-decoration: underline; }
     .proxy-summary .btn { flex: 0 0 auto; }
 
     .integration {
@@ -732,13 +742,19 @@
     .lifecycle-note { color:var(--muted); font-size:11px; }
     .lifecycle-inactive { color:var(--muted); font-size:12px; min-height:72px; padding-right:88px; align-content:center; }
 
+    .result-panel { display: flex; flex-direction: column; }
+
     .result-panel .panel-body {
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
       gap: 10px;
+      min-height: 0;
     }
 
     .result-box {
+      flex: 1 1 0;
       min-height: 360px;
-      max-height: 560px;
       margin: 0;
       overflow: auto;
       border-radius: var(--radius);
@@ -754,6 +770,17 @@
 
     .result-box.error {
       color: oklch(0.86 0.075 25);
+    }
+
+    .result-box.is-empty {
+      display: grid;
+      place-items: center;
+      min-height: 120px;
+      border: 1px solid var(--line);
+      background: var(--platform-bg);
+      color: var(--muted);
+      font-family: inherit;
+      text-align: center;
     }
 
     .quick-list {
@@ -835,9 +862,19 @@
         grid-template-columns: minmax(0, 1fr);
       }
 
+      .result-box { flex: 0 0 auto; max-height: 560px; }
+
       .quick-actions {
         min-width: 0;
       }
+    }
+
+    /* Laptop widths: configuration beside its output, entries as one row underneath. */
+    @media (min-width: 1080px) and (max-width: 1360px) {
+      .work-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .work-grid > aside { grid-column: 1 / -1; }
+      .work-grid > aside .quick-list { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .result-box { flex: 1 1 0; max-height: none; }
     }
 
     @media (max-width: 760px) {
@@ -889,8 +926,6 @@
         flex: 1;
       }
 
-      .account-tools > * { width: 100%; }
-      .account-tools .input, .account-tools .btn { flex-basis: 100%; }
       .proxy-summary { align-items: stretch; flex-direction: column; }
       .proxy-summary .btn { width: 100%; }
 
@@ -952,6 +987,10 @@
       }
     }
   </style>
+  <link rel="stylesheet" href="/static/css/scan-channel.css?v=049">
+  <link rel="stylesheet" href="/static/css/multi-channel.css?v=20261109">
+  <script src="/static/js/scan-channel.js?v=094"></script>
+  <script src="/static/js/fleet-ui.js?v=20261109"></script>
 </head>
 <body>
   <div class="app">
@@ -980,9 +1019,9 @@
           <h2>账号工作台</h2>
           <div class="stat-row" aria-label="运行统计">
             <span class="stat-chip">账号 <strong id="accountCount">0</strong></span>
-            <span class="stat-chip">可用 <strong id="aliveCount">0</strong></span>
-            <span class="stat-chip">待确认 <strong id="pendingCount">0</strong></span>
-            <span class="stat-chip">已失效 <strong id="expiredCount">0</strong></span>
+            <span class="stat-chip ok">可用 <strong id="aliveCount">0</strong></span>
+            <span class="stat-chip warn">待确认 <strong id="pendingCount">0</strong></span>
+            <span class="stat-chip fail">已失效 <strong id="expiredCount">0</strong></span>
             <span hidden>能力 <strong id="featureCount">0</strong>权限 <strong id="currentRoleText">读取中</strong>调用额度 <strong id="currentQuotaText">无限制</strong>当前 <strong id="currentAccountText">未选择</strong></span>
           </div>
         </div>
@@ -1004,7 +1043,8 @@
           </div>
           <div class="panel-actions">
             <button class="btn secondary" id="reloadAccountsBtn" type="button">重新加载</button>
-            <button class="btn secondary" id="mergeAccountsBtn" type="button">合并账号</button>
+            <button class="btn secondary" id="mergeChannelsBtn" type="button" title="把同一个微信在不同渠道扫出的几个 ID 合并成一个多渠道账号，脚本只需保留主账号">合并渠道</button>
+            <button class="btn secondary" id="mergeAccountsBtn" type="button" title="合并误新增的重复账号：来源账号的授权移入保留的 ID，来源 ID 会被删除">合并账号</button>
             <button class="btn secondary" id="addAccountLinkBtn" type="button" title="生成只能录入新 YYB 账号的一次性扫码链接">新增链接</button>
             <a class="btn primary" href="/scan">新增账号</a>
           </div>
@@ -1022,6 +1062,7 @@
           <div class="mobile-account-buttons">
             <button class="btn primary" id="mobileUpdateAccountBtn" type="button">更新扫码</button>
             <a class="btn secondary" id="mobileProxySettingsLink" href="/proxies">管理代理</a>
+            <a class="btn secondary" id="mobileMultiScanLink" href="/scan">多渠道扫码</a>
             <button class="btn secondary" id="mobileSyncAccountBtn" type="button">同步到面板</button>
           </div>
           <p id="mobileAccountFeedback" role="status" hidden></p>
@@ -1047,6 +1088,7 @@
               <button class="btn secondary" id="saveRemarkBtn" type="button">保存备注</button>
               <button class="btn secondary" id="syncQingLongBtn" type="button">同步到面板</button>
               <button class="btn secondary" id="updateAccountLinkBtn" type="button" title="生成只能更新当前账号的一次性扫码链接">生成更新链接</button>
+              <a class="btn secondary" id="multiScanLink" href="/scan" title="给当前账号补扫其他渠道，或重新扫码更新">多渠道扫码</a>
               <button class="btn danger" id="deleteAccountBtn" type="button">删除账号</button>
             </div>
             <div class="proxy-summary">
@@ -1055,6 +1097,15 @@
                 <strong id="accountProxyStatus">选择账号后读取配置</strong>
               </div>
               <a class="btn secondary" id="proxySettingsLink" href="/proxies">管理代理</a>
+            </div>
+            <div class="proxy-summary">
+              <div class="proxy-summary-copy">
+                <label for="accountCircuitEnabled"><input id="accountCircuitEnabled" type="checkbox" disabled aria-describedby="accountCircuitStatus"> 当前账号启用协议熔断</label>
+                <p class="field-note" id="accountCircuitStatus" role="status">选择账号后读取设置</p>
+                <span class="field-note">仅控制当前渠道账号。全局关闭时所有账号均不熔断，独立限速与黑名单不变。</span>
+                <a id="accountCircuitGlobalLink" href="/settings#circuitCard" hidden>管理全局总控</a>
+              </div>
+              <button class="btn secondary" id="saveAccountCircuit" type="button" disabled>保存账号熔断</button>
             </div>
             <div class="form-grid">
               <div class="field">
@@ -1120,7 +1171,7 @@
             <button class="btn secondary" id="copyResultBtn" type="button">复制</button>
           </div>
           <div class="panel-body">
-            <pre class="result-box" id="resultBox">选择账号并执行调用后，返回内容会显示在这里。</pre>
+            <pre class="result-box is-empty" id="resultBox">选择账号并执行调用后，返回内容会显示在这里。</pre>
           </div>
         </section>
 
@@ -1189,6 +1240,16 @@
     </main>
   </div>
 
+  <dialog class="link-dialog" id="mergeChannelsDialog" aria-labelledby="mergeChannelsTitle">
+    <div class="link-dialog-body">
+      <div class="link-dialog-head"><div><h2 id="mergeChannelsTitle">合并为多渠道账号</h2><p>同一个微信在不同渠道各扫出了一个 ID，合并后脚本只需要保留主账号，请求会在各渠道之间自动轮换。</p></div><button class="link-dialog-close" id="mergeChannelsClose" type="button" aria-label="关闭合并渠道">×</button></div>
+      <div class="field"><label for="mergeChannelsPrimary">主账号</label><select class="input" id="mergeChannelsPrimary"></select><span class="field-note">脚本和面板里使用这个 ID；已是多渠道账号的可以继续补充渠道。</span></div>
+      <div class="field"><label id="mergeChannelsListLabel">并入的账号</label><div class="fleet-pick-list" id="mergeChannelsList" role="group" aria-labelledby="mergeChannelsListLabel"></div></div>
+      <p class="link-dialog-footnote">合并前会核对微信 unionid：不是同一个微信的账号会被拒绝，可以在结果里选择仍然合并。合并不会删除任何账号，卡片上随时可以拆分。</p>
+      <div class="fleet-results" id="mergeChannelsResults" role="status" aria-live="polite"></div>
+      <div class="inline-actions" style="margin-top:16px"><button class="btn secondary" id="mergeChannelsCancelBtn" type="button">取消</button><button class="btn primary" id="mergeChannelsConfirmBtn" type="button">合并</button></div>
+    </div>
+  </dialog>
   <dialog class="link-dialog" id="mergeAccountDialog" aria-labelledby="mergeAccountTitle">
     <div class="link-dialog-body">
       <div class="link-dialog-head"><div><h2 id="mergeAccountTitle">合并误新增账号</h2><p>将误新增账号的授权移入原 ID，不按昵称自动判断身份。</p></div><button class="link-dialog-close" id="mergeAccountClose" type="button" aria-label="关闭合并">×</button></div>
@@ -1209,10 +1270,14 @@
         <button class="link-dialog-close" id="accountLinkDialogClose" type="button" aria-label="关闭">×</button>
       </div>
       <form id="accountLinkConfigPane">
+        <div class="field">
+          <label><input id="accountLinkMulti" type="checkbox"> 开放多渠道授权</label>
+          <span class="field-note">允许同一微信逐个扫码，分别保存各渠道并归组。原账号 ID 保留，点击“完成授权”或到期后链接失效。</span>
+        </div>
         <div class="field" id="accountLinkProductField">
           <label for="accountLinkProduct">本次扫码渠道</label>
-          <select class="input" id="accountLinkProduct"><option value="appstore">YYB</option><option value="pcmgr">PCMgr</option></select>
-          <span class="field-note">切换前会说明影响，扫码成功后保留原账号 ID。</span>
+          <select class="input" id="accountLinkProduct"><option value="appstore">YYB</option><option value="pcmgr">PCMgr</option><option value="gameassist">GameAssist</option></select>
+          <span class="field-note" id="accountLinkProductNote">切换前会说明影响，扫码成功后保留原账号 ID。</span>
         </div>
         <div class="field">
           <label for="accountLinkTTL">链接有效期（分钟）</label>
@@ -1238,7 +1303,7 @@
           <a class="btn primary" id="accountLinkOpenBtn" href="#" target="_blank" rel="noopener">打开链接</a>
           <button class="btn secondary" id="accountLinkDoneBtn" type="button">完成</button>
         </div>
-        <p class="link-dialog-footnote">请勿公开转发或保存二维码。链接在有效期结束或成功授权后立即失效。</p>
+        <p class="link-dialog-footnote">请勿公开转发或保存二维码。单渠道成功后失效；多渠道需点击“完成授权”，也会按原有效期到期。</p>
       </section>
     </div>
   </dialog>
@@ -1262,7 +1327,9 @@
       proxyConfigs: new Map(),
       selectedOpenID: "",
       lastResult: "",
-      expiredIntroPlayed: false,
+      // Ids that were already expired at the last render. It stays null until the
+      // first render, so opening the page never replays failures that are old.
+      expiredSeen: null,
       syncingAccount: false
     };
 
@@ -1368,6 +1435,7 @@
           if (element) element.hidden = !isAdmin;
         });
         $("qingLongSettings").hidden = !isAdmin;
+		$("accountCircuitGlobalLink").hidden = !isAdmin;
         document.querySelector(".account-maintenance").hidden = !isAdmin;
         $("panelAdminNote").hidden = isAdmin;
       } catch {
@@ -1386,6 +1454,7 @@
     function statusText(status) {
       if (status === "alive") return "可用";
       if (status === "expired") return "需重扫";
+      if (status === "session_only") return "需补授权";
       return "待确认";
     }
 
@@ -1431,7 +1500,13 @@
 
     function lifecycleMarkup(account) {
       if (account.status === "expired") return '<span class="account-lifecycle lifecycle-inactive">保活已停止 · 重新扫码后恢复</span>';
+      if (account.status === "session_only") return '<span class="account-lifecycle lifecycle-inactive">授权已失效 · 仅尝试原会话，请重新扫码</span>';
+      if (account.scan_product === 'ldplayer' || account.scan_product === 'qbbrowser' && !account.credential_expires_at) return '<span class="account-lifecycle lifecycle-inactive">有效期未知 · 自动续期尚未验证，以实际取码结果为准</span>';
       const now = Math.floor(Date.now() / 1000);
+      if(account.scan_product==='qbbrowser'){
+        const due=Number(account.credential_expires_at),remaining=Math.max(0,due-now),interval=Number(account.credential_expires_in||due-now),ratio=interval>0?Math.min(1,remaining/interval):0;
+        return `<span class="account-lifecycle" aria-label="QQ 浏览器凭据有效期"><span class="lifecycle-row"><span class="lifecycle-label">访问凭据</span><span class="lifecycle-track"><span style="--lifecycle-color:${lifecycleColor(ratio)};width:${(ratio*100).toFixed(1)}%"></span></span><span class="lifecycle-value">${remaining?lifecycleDuration(remaining):'待刷新'}</span></span><span class="lifecycle-note">按上游期限刷新 · 长期寿命待验证</span></span>`;
+      }
       if(account.scan_product==='pcmgr'){
 		const due=Number(account.credential_expires_at||0),remaining=Math.max(0,due-now),interval=Number(account.credential_expires_in||86400),ratio=Math.min(1,remaining/interval);
 		return `<span class="account-lifecycle" aria-label="PCMgr 续期计划"><span class="lifecycle-row" title="计划执行续期的时间，不代表服务端真实有效期"><span class="lifecycle-label">下次续期</span><span class="lifecycle-track"><span style="--lifecycle-color:${lifecycleColor(ratio)};width:${(ratio*100).toFixed(1)}%"></span></span><span class="lifecycle-value">${due?remaining?lifecycleDuration(remaining):'待续期':'未记录'}</span></span><span class="lifecycle-note">PCMgr · 续期计划，非实际有效期</span></span>`;
@@ -1447,8 +1522,8 @@
       const scanClass = !observed || scanRemaining <= 0 ? "expired" : scanRemaining < 5 * 86400 ? "warn" : "scan";
       const autoClass = !expiresAt || autoRemaining <= 0 ? "expired" : autoRemaining < 15 * 60 ? "warn" : "";
       return `<span class="account-lifecycle" aria-label="账号有效期">
-        <span class="lifecycle-row ${autoClass}"><span class="lifecycle-label">保活凭据</span><span class="lifecycle-track"><span style="--lifecycle-color:${lifecycleColor(autoRatio / 100)};width:${autoRatio.toFixed(1)}%"></span></span><span class="lifecycle-value">${expiresAt ? lifecycleDuration(autoRemaining) : "未记录"}</span></span>
-        <span class="lifecycle-row ${scanClass}"><span class="lifecycle-label">扫码 30天</span><span class="lifecycle-track"><span style="--lifecycle-color:${lifecycleColor(scanRatio / 100)};width:${scanRatio.toFixed(1)}%"></span></span><span class="lifecycle-value">${observed ? lifecycleDuration(scanRemaining) : "未记录"}</span></span>
+        <span class="lifecycle-row ${autoClass}"><span class="lifecycle-label">${account.scan_product === 'gameassist' ? '刷新计划' : '保活凭据'}</span><span class="lifecycle-track"><span style="--lifecycle-color:${lifecycleColor(autoRatio / 100)};width:${autoRatio.toFixed(1)}%"></span></span><span class="lifecycle-value">${expiresAt ? lifecycleDuration(autoRemaining) : "未记录"}</span></span>
+        <span class="lifecycle-row ${scanClass}" title="扫码后30天的重新授权提醒，不保证服务端在此期间持续可用"><span class="lifecycle-label">重扫提醒</span><span class="lifecycle-track"><span style="--lifecycle-color:${lifecycleColor(scanRatio / 100)};width:${scanRatio.toFixed(1)}%"></span></span><span class="lifecycle-value">${observed ? lifecycleDuration(scanRemaining) : "未记录"}</span></span>
         <span class="lifecycle-note">${observed ? `扫码 ${formatChecked(observed)}` : "扫码时间未记录"}${account.credential_expires_at ? ` · 到期 ${formatChecked(account.credential_expires_at)}` : ""}</span>
       </span>`;
     }
@@ -1464,6 +1539,7 @@
       state.lastResult = text;
       $("resultBox").textContent = text;
       $("resultBox").classList.toggle("error", Boolean(isError));
+      $("resultBox").classList.remove("is-empty");
       $("resultMeta").textContent = meta || "已更新";
     }
 
@@ -1486,11 +1562,16 @@
       $("syncAllQingLongBtn").disabled = state.accounts.length === 0;
       $("deleteAccountBtn").disabled = !selected;
       $("mergeAccountsBtn").disabled = state.accounts.length < 2;
+      $("mergeChannelsBtn").disabled = state.accounts.length < 2;
+      $("multiScanLink").href = selected ? FleetUI.scanHref(selected) : "/scan?multi=1";
       $("proxySettingsLink").href = selected ? `/proxies?ref=${encodeURIComponent(selected.id)}` : "/proxies";
       document.querySelectorAll(".account-card").forEach(card => {
-        const selected = card.dataset.openid === state.selectedOpenID;
+        // A multi-channel card is selected when any of its accounts is.
+        const members = card.dataset.memberOpenids ? JSON.parse(card.dataset.memberOpenids) : [card.dataset.openid];
+        const selected = members.includes(state.selectedOpenID);
         card.classList.toggle("selected", selected);
         card.querySelector(".account-select").setAttribute("aria-pressed", String(selected));
+        card.querySelectorAll(".fleet-member").forEach(row => row.classList.toggle("selected", row.dataset.openid === state.selectedOpenID));
       });
       placeMobileAccountActions();
       updateFeatureHint();
@@ -1504,6 +1585,7 @@
       if (dock.hidden) return;
       $("mobileAccountName").textContent = `ID ${account.id} · ${accountName(account)}`;
       $("mobileProxySettingsLink").href = `/proxies?ref=${encodeURIComponent(account.id)}`;
+      $("mobileMultiScanLink").href = FleetUI.scanHref(account);
       if (card.nextElementSibling !== dock) card.after(dock);
     }
 
@@ -1522,6 +1604,36 @@
       syncSelectedAccount();
     }
 
+    function selectAccount(account) {
+      state.selectedOpenID = account.openid;
+      const params = new URLSearchParams(location.search);
+      params.set("ref", account.id);
+      history.replaceState(null, "", `/?${params}`);
+      syncSelectedAccount();
+      loadAccountProxySummary();
+      setActivity(`已选择账号：${accountName(account)}`);
+      requestAnimationFrame(() => {
+        const dock = $("mobileAccountActions");
+        if (!dock.hidden) dock.scrollIntoView({ block:"nearest", behavior:matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+      });
+    }
+
+    async function setAccountStatus(account, status, control) {
+      const number = accountNumber(account);
+      if (status === "expired" && !confirm(`确认将账号 ${number} 标记为已失效，并从青龙移除？`)) return;
+      control.disabled = true;
+      try {
+        const result = await api("POST", "/accounts/status", { ref: String(account.id), status });
+        const index = state.accounts.findIndex(item => item.id === account.id);
+        if (index >= 0) state.accounts[index] = result.account;
+        renderAccounts();
+        setActivity(status === "expired" ? `账号 ${number} 已标记失效，青龙关联已清理` : `账号 ${number} 已确认仍有效`);
+      } catch (error) {
+        control.disabled = false;
+        setActivity(`账号状态更新失败：${error.message}`);
+      }
+    }
+
     function renderAccounts() {
       const strip = $("accountStrip");
       parkMobileAccountActions();
@@ -1531,7 +1643,11 @@
         const status = account.status === "alive" || account.status === "expired" ? account.status : "pending";
         return (filter === "all" || status === filter) && (!query || [accountName(account), account.nickname, account.remark, account.id, account.openid].some(value => String(value ?? "").toLocaleLowerCase().includes(query)));
       });
-      $("accountFilterCount").textContent = `显示 ${visible.length} / ${state.accounts.length} 个账号`;
+      // Accounts of one fleet share a card, shown whenever one of them matches.
+      const matched = new Set(visible.map(account => account.id));
+      const shown = FleetUI.groups(state.accounts).filter(group => group.members.some(member => matched.has(member.id)));
+      const fleetCount = shown.filter(FleetUI.isFleet).length;
+      $("accountFilterCount").textContent = `显示 ${shown.reduce((sum, group) => sum + group.members.length, 0)} / ${state.accounts.length} 个账号${fleetCount ? ` · ${fleetCount} 个多渠道账号` : ""}`;
       if (!state.accounts.length) {
         strip.innerHTML = `<div class="empty-state">暂无账号，点击“新增账号”开始扫码。</div>`;
         state.selectedOpenID = "";
@@ -1544,17 +1660,23 @@
       }
 
       strip.innerHTML = "";
-      const playExpiredIntro = !state.expiredIntroPlayed;
+      const previouslyExpired = state.expiredSeen;
       if (!visible.length) strip.innerHTML = '<div class="empty-state">没有匹配的账号，试试其他关键词或状态。</div>';
-      for (const account of visible) {
+      for (const group of shown) {
+        if (FleetUI.isFleet(group)) {
+          strip.appendChild(FleetUI.card(group, previouslyExpired));
+          continue;
+        }
+        const account = group.primary;
         const name = accountName(account);
 		const proxy = proxyText(state.proxyConfigs.get(String(account.id)));
         const isExpired = account.status === "expired";
         const cls = isExpired ? "expired" : account.rescan_recommended ? "warning" : statusClass(account.status);
-        const status = isExpired ? "已失效" : account.rescan_recommended ? "建议重扫" : statusText(account.status);
-        const pendingConfirmation = account.status !== "alive" && account.status !== "expired";
+        const status = isExpired ? "已失效" : account.status === "session_only" ? "需补授权" : account.rescan_recommended ? "建议重扫" : statusText(account.status);
+        const pendingConfirmation = account.status !== "alive" && account.status !== "expired" && account.status !== "session_only";
         const button = document.createElement("article");
-        button.className = `account-card ${cls}${isExpired && playExpiredIntro ? " expired-alert" : ""}`;
+        const justExpired = isExpired && previouslyExpired !== null && !previouslyExpired.has(account.id);
+        button.className = `account-card ${cls}${justExpired ? " expired-alert" : ""}`;
         button.dataset.openid = account.openid;
         if (isExpired) button.dataset.stateLabel = "已失效";
         const number = accountNumber(account);
@@ -1569,40 +1691,28 @@
               <span class="account-header-tools">
               ${pendingConfirmation
                 ? `<button type="button" class="account-status account-status-toggle ${cls}" aria-expanded="false" aria-controls="confirm-account-${account.id}" aria-label="确认账号 ${escapeHTML(number)} 的状态"><span class="status-dot"></span>${status}<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>`
-                : `<span class="account-status ${cls}" title="${account.rescan_recommended ? "RefreshToken 已使用约 25 天，建议在失效前重新扫码" : ""}"><span class="status-dot"></span>${status}</span>`}
-              <span class="scan-channel-badge" title="扫码渠道：${account.scan_product === 'pcmgr' ? 'PCMgr' : 'YYB'}" aria-label="${account.scan_product === 'pcmgr' ? 'PCMgr' : 'YYB'} 渠道"><img alt="" src="/static/images/scan-${account.scan_product === 'pcmgr' ? 'pcmgr' : 'yyb'}.png"></span>
+                : `<span class="account-status ${cls}" title="${account.status === "session_only" ? "授权已拒绝，原会话可尝试使用，不代表保活恢复" : account.rescan_recommended ? "RefreshToken 已使用约 25 天，建议在失效前重新扫码" : ""}"><span class="status-dot"></span>${status}</span>`}
+              <span class="scan-channel-badge" title="扫码渠道：${scanChannelName(account.scan_product)}" aria-label="${scanChannelName(account.scan_product)} 渠道"><img alt="" src="/static/images/scan-${scanChannelBadge(account.scan_product)}.png?v=095"></span>
               </span>
             </span>
             <span class="account-meta" title="最后检查 ${formatChecked(account.last_checked_at)}">ID ${escapeHTML(number)} · ${escapeHTML(proxy)}${!isExpired && state.proxyConfigs.get(String(account.id))?.keepalive_supported === false ? " · 不可保活" : ""}</span>
             <span class="account-openid" title="OpenID: ${escapeHTML(account.openid)}">OpenID: ${escapeHTML(account.openid)}</span>
           </span>
           ${lifecycleMarkup(account)}
-          <span class="account-row-actions"><button type="button" class="btn secondary" data-update-account aria-label="更新 ${escapeHTML(name)} 的扫码">更新</button><a class="btn" href="/proxies?ref=${encodeURIComponent(account.id)}" aria-label="管理 ${escapeHTML(name)} 的代理">代理</a></span>
+          <span class="account-row-actions"><button type="button" class="btn secondary" data-update-account aria-label="更新 ${escapeHTML(name)} 的扫码">更新</button><a class="btn secondary" href="${FleetUI.scanHref(account)}" aria-label="给 ${escapeHTML(name)} 扫更多渠道">多渠道扫码</a><a class="btn secondary" href="/proxies?ref=${encodeURIComponent(account.id)}" aria-label="管理 ${escapeHTML(name)} 的代理">代理</a></span>
           ${pendingConfirmation ? `<div class="account-confirm-actions" id="confirm-account-${account.id}" hidden><span>确认账号状态</span><button type="button" class="btn small" data-confirm-status="alive">仍有效</button><button type="button" class="btn small danger" data-confirm-status="expired">已失效</button></div>` : ""}
         `;
         button.querySelector("img").addEventListener("error", event => {
           event.currentTarget.classList.add("hidden");
           button.querySelector(".avatar-letter").classList.remove("hidden");
         });
-        button.addEventListener("click", () => {
-          state.selectedOpenID = account.openid;
-          const params = new URLSearchParams(location.search);
-          params.set("ref", account.id);
-          history.replaceState(null, "", `/?${params}`);
-          syncSelectedAccount();
-          loadAccountProxySummary();
-          setActivity(`已选择账号：${name}`);
-          requestAnimationFrame(() => {
-            const dock = $("mobileAccountActions");
-            if (!dock.hidden) dock.scrollIntoView({ block:"nearest", behavior:matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-          });
-        });
+        button.addEventListener("click", () => selectAccount(account));
         button.querySelector("[data-update-account]").addEventListener("click", event => {
           event.stopPropagation();
           button.click();
           openAccountLinkDialog("update");
         });
-        button.querySelector(".account-row-actions a").addEventListener("click", event => event.stopPropagation());
+        button.querySelectorAll(".account-row-actions a").forEach(link => link.addEventListener("click", event => event.stopPropagation()));
         button.querySelector(".account-status-toggle")?.addEventListener("click", event => {
           event.stopPropagation();
           const toggle = event.currentTarget;
@@ -1610,29 +1720,18 @@
           toggle.setAttribute("aria-expanded", String(expanded));
           button.querySelector(".account-confirm-actions").hidden = !expanded;
         });
-        button.querySelectorAll("[data-confirm-status]").forEach(action => action.addEventListener("click", async event => {
+        button.querySelectorAll("[data-confirm-status]").forEach(action => action.addEventListener("click", event => {
           event.stopPropagation();
-          const status = action.dataset.confirmStatus;
-          if (status === "expired" && !confirm(`确认将账号 ${number} 标记为已失效，并从青龙移除？`)) return;
-          action.disabled = true;
-          try {
-            const result = await api("POST", "/accounts/status", { ref: String(account.id), status });
-            const index = state.accounts.findIndex(item => item.id === account.id);
-            if (index >= 0) state.accounts[index] = result.account;
-            renderAccounts();
-            setActivity(status === "expired" ? `账号 ${number} 已标记失效，青龙关联已清理` : `账号 ${number} 已确认仍有效`);
-          } catch (error) {
-            action.disabled = false;
-            setActivity(`账号状态更新失败：${error.message}`);
-          }
+          setAccountStatus(account, action.dataset.confirmStatus, action);
         }));
         strip.appendChild(button);
       }
-      state.expiredIntroPlayed = true;
+      state.expiredSeen = new Set(state.accounts.filter(item => item.status === "expired").map(item => item.id));
       renderStats();
     }
 
     async function loadAccountProxySummary() {
+      loadAccountCircuit();
       const account = getSelectedAccount();
       if (!account) {
         $("accountProxyStatus").textContent = "选择账号后读取配置";
@@ -1650,6 +1749,57 @@
         if (state.selectedOpenID === openid) $("accountProxyStatus").textContent = `读取失败：${error.message}`;
       }
     }
+
+    let circuitLoadSequence = 0;
+    let circuitSaving = false;
+    let circuitMasterEnabled = false;
+    async function loadAccountCircuit() {
+      const sequence = ++circuitLoadSequence;
+      const account = getSelectedAccount();
+      $("accountCircuitEnabled").disabled = true;
+      $("accountCircuitEnabled").checked = false;
+      $("saveAccountCircuit").disabled = true;
+      $("accountCircuitStatus").textContent = account ? "正在读取熔断设置" : "选择账号后读取设置";
+      if (!account) { $("accountCircuitEnabled").checked = false; return; }
+      try {
+        const data = await api("GET", `/accounts/circuit-settings?ref=${encodeURIComponent(account.id)}`);
+        if (sequence !== circuitLoadSequence) return;
+        circuitMasterEnabled = data.global_enabled;
+        $("accountCircuitEnabled").checked = data.effective;
+        $("accountCircuitStatus").textContent = !data.global_enabled ? `当前不生效：全局总控已关闭。账号原设置：${data.account_enabled ? "开启" : "关闭"}，总控开启后恢复。` : data.effective ? "当前生效：此账号启用熔断" : "当前生效：此账号已关闭熔断";
+        $("accountCircuitEnabled").disabled = circuitSaving || !data.global_enabled;
+        $("saveAccountCircuit").disabled = circuitSaving || !data.global_enabled;
+      } catch (error) {
+        if (sequence === circuitLoadSequence) $("accountCircuitStatus").textContent = `读取失败：${error.message}，请刷新重试`;
+      }
+    }
+    $("saveAccountCircuit").addEventListener("click", async () => {
+      const account = getSelectedAccount();
+      if (!account || circuitSaving || !circuitMasterEnabled) return;
+      const enabled = $("accountCircuitEnabled").checked;
+      circuitSaving = true;
+      $("accountCircuitEnabled").disabled = true;
+      $("saveAccountCircuit").disabled = true;
+      let saveError = "";
+      try {
+        await api("PUT", `/accounts/circuit-settings?ref=${encodeURIComponent(account.id)}`, {enabled});
+        setActivity(`账号 ID ${account.id} 熔断设置已保存`);
+      } catch (error) {
+        saveError = error.message;
+        setActivity(`保存熔断设置失败：${error.message}`);
+      } finally {
+        circuitSaving = false;
+        await loadAccountCircuit();
+        if (saveError && getSelectedAccount()?.id === account.id) $("accountCircuitStatus").textContent = `保存失败：${saveError}。当前选择已重新读取，请重试。`;
+      }
+    });
+
+    window.addEventListener("storage", event => {
+      if (event.key === "yyb-circuit-settings-changed" && !circuitSaving) loadAccountCircuit();
+    });
+    window.addEventListener("focus", () => {
+      if (!circuitSaving) loadAccountCircuit();
+    });
 
     function renderFeatures() {
       const select = $("featureSel");
@@ -1697,7 +1847,7 @@
     function updateFeatureHint() {
       const feature = currentFeatureName();
       const account = getSelectedAccount();
-      const product = account?.scan_product === "pcmgr" ? "PCMgr" : "YYB";
+      const product = scanChannelName(account?.scan_product);
       $("testProvider").textContent = account ? product : "系统默认渠道";
       for (const option of $("featureSel").options) {
         const item = state.features.find(item => item.name === option.dataset.name);
@@ -1729,9 +1879,10 @@
       if (!endpoint) throw new Error("当前没有可调用能力。");
       if (feature?.requiresAppID !== false && !appID) throw new Error("请输入 APPID。");
       const isOAuth = endpoint === "oauth", isQRCodeAuth = endpoint === "qrcodeauth";
+      const protocolRef = account && endpoint !== "getUserInfo" && account.fleet_primary_id ? String(account.fleet_primary_id) : account?.openid;
       const body = isQRCodeAuth ? (account ? {product: account.scan_product || "appstore"} : undefined)
         : isOAuth ? {ref: String(account.id), appid: appID, redirect_uri: $("oauthRedirectInput").value.trim(), scope: $("oauthScopeInput").value, state: $("oauthStateInput").value.trim()}
-        : {ref: account.openid};
+        : {ref: protocolRef};
       if (!isOAuth && feature?.requiresAppID !== false) body.app_id = appID;
       if (isOAuth && !body.redirect_uri) throw new Error("请填写公众号回调地址。");
       if (feature?.needsPayload) {
@@ -1798,7 +1949,7 @@
         $("accountStrip").innerHTML = `<div class="empty-state">账号加载中</div>`;
       }
       try {
-        state.accounts = await api("GET", "/accounts");
+        state.accounts = await api("GET", "/accounts?include_members=1");
 		state.proxyConfigs.clear();
 		await Promise.all(state.accounts.map(async account => {
 		  try { state.proxyConfigs.set(String(account.id), await api("GET", `/accounts/proxy?ref=${encodeURIComponent(account.id)}`)); } catch { /* Selected account reports details. */ }
@@ -1967,7 +2118,8 @@
         renderAccounts();
         const panelName = $("qingLongType").value === "daidai" ? "呆呆面板" : $("qingLongType").value === "arcadia" ? "Arcadia" : "青龙";
         const number = accountNumber(account);
-        setActivity(result.added ? `账号 ${number} 已添加到${panelName} YYB_SERVER` : `${panelName} YYB_SERVER 已包含账号 ${number}`);
+        const listed = result.synced_id && result.synced_id !== account.id ? `${number}（多渠道账号，面板列出主账号 ${result.synced_id}）` : number;
+        setActivity(result.added ? `账号 ${listed} 已添加到${panelName} YYB_SERVER` : `${panelName} YYB_SERVER 已包含账号 ${listed}`);
       } catch (error) {
         setActivity(`同步面板失败：${error.message}`);
         if (error.message.includes("配置")) $("qingLongSettings").open = true;
@@ -1991,7 +2143,7 @@
 
     function openMergeAccountDialog() {
       if (state.accounts.length < 2) return;
-      const options = state.accounts.map(account => `<option value="${account.id}">ID ${account.id} · ${escapeHTML(accountName(account))} · ${account.scan_product === 'pcmgr' ? 'PCMgr' : 'YYB'}</option>`).join("");
+      const options = state.accounts.map(account => `<option value="${account.id}">ID ${account.id} · ${escapeHTML(accountName(account))} · ${scanChannelName(account.scan_product)}</option>`).join("");
       $("mergeSourceAccount").innerHTML = options; $("mergeTargetAccount").innerHTML = options;
       const source = getSelectedAccount() || state.accounts.at(-1);
       $("mergeSourceAccount").value = String(source.id);
@@ -2010,7 +2162,7 @@
         const result = await api("POST", "/accounts/merge", {source_ref:source,target_ref:target,confirm,preview_key:mergePreviewKey});
         if (!confirm) {
           mergePreviewKey = result.preview_key;
-          $("mergeAccountPreview").textContent = `将 ID ${result.source.id}（${accountName(result.source)}，${result.source.scan_product === 'pcmgr' ? 'PCMgr' : 'YYB'}）的授权移入 ID ${result.target.id}。来源 ID ${result.source.id} 将删除。${result.note}`;
+          $("mergeAccountPreview").textContent = `将 ID ${result.source.id}（${accountName(result.source)}，${scanChannelName(result.source.scan_product)}）的授权移入 ID ${result.target.id}。来源 ID ${result.source.id} 将删除。${result.note}`;
         } else {
           $("mergeAccountDialog").close(); mergePreviewKey = "";
           const params = new URLSearchParams(location.search); params.set("ref", result.account.id); history.replaceState(null,"",`/?${params}`);
@@ -2033,6 +2185,9 @@
       pendingAccountLinkAccount = account;
       confirmedAccountLinkProduct = account.scan_product || "appstore";
       $("accountLinkProduct").value = confirmedAccountLinkProduct;
+      $("accountLinkMulti").checked = false;
+      $("accountLinkProduct").disabled = false;
+      $("accountLinkProductNote").textContent = "切换前会说明影响，扫码成功后保留原账号 ID。";
       $("accountLinkProductField").hidden = kind !== "update";
       $("accountLinkDialogTitle").textContent = kind === "update" ? "生成更新链接" : "生成新增链接";
       $("accountLinkDialogDescription").textContent = kind === "update"
@@ -2071,8 +2226,9 @@
       button.disabled = true;
       button.textContent = "正在生成";
       try {
-        const product = kind === "update" ? $("accountLinkProduct").value : "";
-        const result = await api("POST", "/api/account-links", { kind, ref: String(account.id), ttl_seconds: minutes * 60, product, confirm_switch:kind === "update" && product !== (account.scan_product || "appstore") && product === confirmedAccountLinkProduct });
+        const multi = $("accountLinkMulti").checked;
+        const product = kind === "update" ? (multi ? account.scan_product || "appstore" : $("accountLinkProduct").value) : "";
+        const result = await api("POST", "/api/account-links", { kind, ref: String(account.id), ttl_seconds: minutes * 60, product, allow_multi_channel:multi, confirm_switch:!multi && kind === "update" && product !== (account.scan_product || "appstore") && product === confirmedAccountLinkProduct });
         const shareText = accountLinkShareText(kind, account, result.url);
         let copied = true;
         try { await copyText(shareText, $("accountLinkURL")); } catch { copied = false; }
@@ -2086,7 +2242,7 @@
         $("accountLinkResultPane").hidden = false;
         $("accountLinkURL").value = shareText;
         $("accountLinkOpenBtn").href = result.url;
-        $("accountLinkExpiry").textContent = `有效期至 ${new Date(result.expires_at * 1000).toLocaleString()}。成功授权后链接立即失效。`;
+        $("accountLinkExpiry").textContent = `有效期至 ${new Date(result.expires_at * 1000).toLocaleString()}。${result.allow_multi_channel ? '已开放多渠道，授权人点击“完成授权”后链接失效。' : '成功授权后链接立即失效。'}`;
         renderExistingAccountLinks(result.existing || []);
         requestAnimationFrame(() => $("accountLinkCopyBtn").focus());
       } catch (error) {
@@ -2115,7 +2271,7 @@
       $("accountLinkExistingSummary").textContent = blocked
         ? `已拦截：该账号已有 ${items.length} 条未消费链接。使用现有链接，或作废后再生成。`
         : `该账号已有 ${items.length} 条未消费链接。`;
-      $("accountLinkExistingList").innerHTML = items.map(item => `<div class="link-dialog-existing-row"><span>链接 ${item.id}${item.product ? ` · ${item.product === 'pcmgr' ? 'PCMgr' : 'YYB'}` : ''} · 有效期至 ${new Date(item.expires_at * 1000).toLocaleString()}</span><span class="inline-actions"><button class="btn secondary" type="button" data-existing-copy="${item.id}">复制</button><a class="btn secondary" href="${item.url || '#'}" target="_blank" rel="noopener">打开</a><button class="btn secondary" type="button" data-existing-revoke="${item.id}">作废</button></span></div>`).join("");
+      $("accountLinkExistingList").innerHTML = items.map(item => `<div class="link-dialog-existing-row"><span>链接 ${item.id}${item.allow_multi_channel ? ' · 多渠道' : item.product ? ` · ${scanChannelName(item.product)}` : ''} · 有效期至 ${new Date(item.expires_at * 1000).toLocaleString()}</span><span class="inline-actions"><button class="btn secondary" type="button" data-existing-copy="${item.id}">复制</button><a class="btn secondary" href="${item.url || '#'}" target="_blank" rel="noopener">打开</a><button class="btn secondary" type="button" data-existing-revoke="${item.id}">作废</button></span></div>`).join("");
       const account = pendingAccountLinkAccount;
       $("accountLinkExistingList").querySelectorAll("[data-existing-copy]").forEach(button => button.onclick = async () => { const item = items.find(entry => String(entry.id) === button.dataset.existingCopy); if (!item?.url) return; try { await copyText(accountLinkShareText(item.kind || pendingAccountLinkKind, account, item.url)); button.textContent = "已复制"; setTimeout(() => { button.textContent = "复制"; }, 1600); } catch { setActivity("分享内容已选中，请按 Ctrl+C"); } });
       $("accountLinkExistingList").querySelectorAll("[data-existing-revoke]").forEach(button => button.onclick = async () => {
@@ -2285,6 +2441,7 @@
 
     $("reloadAccountsBtn").addEventListener("click", loadAccounts);
     $("mergeAccountsBtn").addEventListener("click", openMergeAccountDialog);
+    FleetUI.bindMergeDialog();
     $("mergeAccountClose").addEventListener("click", () => { if (!mergeBusy) $("mergeAccountDialog").close(); });
     $("mergeAccountDialog").addEventListener("cancel", event => { if (mergeBusy) event.preventDefault(); });
     $("mergeSourceAccount").addEventListener("change", resetMergePreview);
@@ -2306,6 +2463,12 @@
     $("updateAccountLinkBtn").addEventListener("click", () => openAccountLinkDialog("update"));
     $("addAccountLinkBtn").addEventListener("click", () => openAccountLinkDialog("add"));
     $("accountLinkConfigPane").addEventListener("submit", event => { event.preventDefault(); createAccountLink(); });
+    $("accountLinkMulti").addEventListener("change", () => {
+      $("accountLinkProduct").disabled = $("accountLinkMulti").checked;
+      $("accountLinkProductNote").textContent = $("accountLinkMulti").checked
+        ? "多渠道分别保存并归组，保留原账号渠道和 ID。"
+        : "切换前会说明影响，扫码成功后保留原账号 ID。";
+    });
     $("accountLinkProduct").addEventListener("change", async () => {
       const account = pendingAccountLinkAccount;
       if (!account) return;
@@ -2350,7 +2513,10 @@
     });
     window.addEventListener("pagehide", () => { $("protocolTokenInput").value = ""; });
     $("callBtn").addEventListener("click", callFeature);
-    $("clearResultBtn").addEventListener("click", () => setResult("结果已清空。", "等待调用", false));
+    $("clearResultBtn").addEventListener("click", () => {
+      setResult("结果已清空。", "等待调用", false);
+      $("resultBox").classList.add("is-empty");
+    });
     $("copyResultBtn").addEventListener("click", async () => {
       try {
         await copyText(state.lastResult || $("resultBox").textContent);
@@ -2360,19 +2526,28 @@
       }
     });
 
-    const focusTarget = new URLSearchParams(location.search).get("focus");
+    window.addEventListener("popstate", () => {
+      const ref = new URLSearchParams(location.search).get("ref");
+      const account = ref ? state.accounts.find(item => String(item.id) === ref || item.openid === ref) : state.accounts[0];
+      if (account && account.openid !== state.selectedOpenID) {
+        state.selectedOpenID = account.openid;
+        syncSelectedAccount();
+        loadAccountProxySummary();
+      }
+    });
 
     applyRoleVisibility();
     loadHealth();
     loadFeatures();
+    // The channel list is the server's; cards and the update dialog redraw when it differs from the built-in one.
+    loadScanChannels().then(() => { FleetUI.fillLinkProducts(); if (state.accounts.length) renderAccounts(); });
     loadAccounts().then(() => {
+      const focusTarget = new URLSearchParams(location.search).get("focus");
       if (focusTarget === "accounts" || focusTarget === "test") document.getElementById(focusTarget === "accounts" ? "accountWorkspace" : "callWorkspace")?.scrollIntoView({ block:"start" });
     });
     loadQingLongConfig();
     setInterval(loadHealth, 15000);
   </script>
-  <link rel="stylesheet" href="/static/css/scan-channel.css?v=048">
-  <script src="/static/js/scan-channel.js?v=048"></script>
-  <script src="/static/js/platform.js?v=20260930-console"></script>
+  <script src="/static/js/platform.js?v=20261103-skin"></script>
 </body>
 </html>

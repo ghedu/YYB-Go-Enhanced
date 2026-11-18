@@ -10,12 +10,25 @@ import (
 	"sync"
 	"time"
 
+	"yyb_go/internal/eventlog"
 	"yyb_go/internal/protocol"
 	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
 )
 
-const keepAliveRetryBackoff = 5 * time.Minute
+const (
+	keepAliveRetryBackoff        = 5 * time.Minute
+	keepAliveExpiredRetryBackoff = 15 * time.Minute
+)
+
+// What the events that report a death say about the account's last requests: the
+// AppIDs it asked for in the last three minutes, at most twelve. They name no
+// payload and no credential, only identifiers, so the log can show what an
+// account had just done when the upstream refused it.
+const (
+	deathContextWindow = 3 * time.Minute
+	deathContextMax    = 12
+)
 
 func (a *App) startKeepAlive() {
 	if a.cfg.KeepAliveInterval <= 0 {
@@ -24,7 +37,7 @@ func (a *App) startKeepAlive() {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.keepAliveCancel = cancel
 	a.keepAliveDone = make(chan struct{})
-	log.Printf("keepalive: enabled interval=%s refresh_ahead=%s", a.cfg.KeepAliveInterval, a.cfg.KeepAliveAhead)
+	log.Printf("keepalive: enabled interval=%s refresh_ahead=%s appstore_refresh=%s device_identity=%s", a.cfg.KeepAliveInterval, a.cfg.KeepAliveAhead, a.cfg.ASRefreshMode, a.cfg.DeviceIdentity)
 	go func() {
 		defer close(a.keepAliveDone)
 		a.keepAliveLoop(ctx)
@@ -61,7 +74,7 @@ accountsLoop:
 		if ctx.Err() != nil {
 			break accountsLoop
 		}
-		if accountStatus(acc) == "expired" {
+		if accountStatus(acc) == "expired" || acc.SessionOnly() {
 			continue
 		}
 		if a.keepAliveShouldSkip(ctx, acc, time.Now()) {
@@ -80,7 +93,14 @@ accountsLoop:
 			defer cancel()
 			status, refreshed, err := a.refreshAccount(accountCtx, acc, false)
 			if err != nil {
+				fields := eventlog.ForAccount(acc)
+				fields.Rejections = eventRejections(err)
+				a.events.Emit("keepalive.failed", fields)
 				if status == "expired" {
+					fields.Recent = a.events.Recent(acc.ID, deathContextWindow, deathContextMax)
+					a.events.Emit("account.expired", fields)
+				}
+				if status == "expired" || status == store.StatusSessionOnly {
 					a.clearKeepAliveRetry(acc.ID)
 				} else {
 					now := time.Now()
@@ -93,6 +113,7 @@ accountsLoop:
 			}
 			a.clearKeepAliveRetry(acc.ID)
 			if refreshed {
+				a.events.Emit("keepalive.renewed", eventlog.ForAccount(acc))
 				log.Printf("keepalive: account id=%d credentials renewed", acc.ID)
 			}
 		}(acc)
@@ -143,8 +164,13 @@ func keepAliveFailureBackoff(creds protocol.LoginBufferCredentials, now time.Tim
 	if creds.Provider == "pcmgr" {
 		return keepAliveRetryBackoff
 	}
-	// A five-minute delay would skip the entire official four-minute window.
 	remaining := time.Unix(creds.ExpiresAt, 0).Sub(now)
+	if remaining <= 0 {
+		// The token has lapsed, so the renewal window is gone; retrying every
+		// tick only repeats a rejected request upstream.
+		return keepAliveExpiredRetryBackoff
+	}
+	// A five-minute delay would skip the entire official four-minute window.
 	return min(keepAliveRetryBackoff, max(30*time.Second, remaining/2))
 }
 
@@ -159,12 +185,12 @@ func keepAliveAccountTimeout(requestTimeout time.Duration) time.Duration {
 }
 
 func (a *App) refreshLiveness(ctx context.Context, acc *store.WechatAccount) (string, error) {
-	status, _, err := a.refreshAccount(ctx, acc, false)
+	status, _, err := a.refreshAccount(withRefreshSource(ctx, eventlog.SourceManual), acc, false)
 	return a.finishLivenessRefresh(ctx, acc, status), err
 }
 
 func (a *App) refreshLivenessWithProxy(ctx context.Context, acc *store.WechatAccount, proxyValue string, fallbackDirect bool) (string, error) {
-	status, _, err := a.refreshAccountWithPolicy(ctx, acc, true, proxyValue, fallbackDirect, true)
+	status, _, err := a.refreshAccountWithPolicy(withRefreshSource(ctx, eventlog.SourceManual), acc, true, proxyValue, fallbackDirect, true)
 	return a.finishLivenessRefresh(ctx, acc, status), err
 }
 
@@ -181,7 +207,28 @@ func (a *App) refreshAccount(ctx context.Context, acc *store.WechatAccount, forc
 	return a.refreshAccountWithPolicy(ctx, acc, force, "", false, false)
 }
 
+// refreshAccountWithPolicy reports a refresh that was asked for on demand or by
+// hand as account.refreshed / account.refresh_failed. Refreshes with no source
+// (the background loop) are reported by the loop as keepalive.* instead.
 func (a *App) refreshAccountWithPolicy(ctx context.Context, acc *store.WechatAccount, force bool, proxyValue string, fallbackDirect, proxyResolved bool) (string, bool, error) {
+	status, refreshed, err := a.refreshAccountOnce(ctx, acc, force, proxyValue, fallbackDirect, proxyResolved)
+	if source := refreshSource(ctx); source != "" {
+		fields := eventlog.ForAccount(acc).WithSource(source)
+		if refreshed {
+			// The OAuth credentials were renewed, even when a later step failed.
+			a.events.Emit("account.refreshed", fields)
+		}
+		if err != nil {
+			failed := fields
+			failed.Rejections = eventRejections(err)
+			failed.Recent = a.events.Recent(acc.ID, deathContextWindow, deathContextMax)
+			a.events.Emit("account.refresh_failed", failed)
+		}
+	}
+	return status, refreshed, err
+}
+
+func (a *App) refreshAccountOnce(ctx context.Context, acc *store.WechatAccount, force bool, proxyValue string, fallbackDirect, proxyResolved bool) (string, bool, error) {
 	lock := a.refreshLockFor(acc.ID)
 	select {
 	case lock <- struct{}{}:
@@ -197,6 +244,9 @@ func (a *App) refreshAccountWithPolicy(ctx context.Context, acc *store.WechatAcc
 	if accountStatus(latest) == "expired" {
 		return "expired", false, nil
 	}
+	if latest.SessionOnly() {
+		return store.StatusSessionOnly, false, errors.New("authorization rejected; only the existing protocol session may be used; re-scan required")
+	}
 	if latest.Credentials == nil {
 		err = fmt.Errorf("credentials are missing")
 		if setErr := a.db.SetAccountStatus(ctx, latest.ID, "unknown"); setErr != nil {
@@ -206,6 +256,12 @@ func (a *App) refreshAccountWithPolicy(ctx context.Context, acc *store.WechatAcc
 	}
 
 	creds := protocol.CredentialsFromMap(latest.Credentials)
+	if creds.Provider == "ldplayer" || creds.Provider == "qbbrowser" && !creds.QBBrowser.CanRefresh() {
+		if force {
+			return accountStatus(latest), false, protocol.ErrCredentialRenewalUnsupported
+		}
+		return accountStatus(latest), false, nil
+	}
 	refreshAhead, err := a.accountRefreshAhead(ctx, latest.ID)
 	if err != nil {
 		return accountStatus(latest), false, err
@@ -223,14 +279,26 @@ func (a *App) refreshAccountWithPolicy(ctx context.Context, acc *store.WechatAcc
 	refreshed, err := a.refreshCredentialsWithProxy(ctx, creds, proxyValue, fallbackDirect)
 	if err != nil {
 		status := refreshFailureStatus(accountStatus(latest), creds, err, time.Now())
+		if status == "expired" {
+			// OAuth rejection does not prove the separate ILink PSK is revoked.
+			// Retain only an eligible session on the configured protocol route.
+			protocolProxy, directFallback, routeErr := a.resolveWXAppProxy(ctx, latest.ID)
+			if routeErr == nil && (a.pool.HasReusableSession(ctx, latest.ID, protocolProxy) ||
+				protocolProxy != "" && directFallback && a.pool.HasReusableSession(ctx, latest.ID, "")) {
+				status = store.StatusSessionOnly
+			}
+		}
 		applied, setErr := a.db.ApplyCredentialRefresh(ctx, latest, latest.LoginBuffer, latest.Credentials, status)
 		if setErr != nil {
 			err = fmt.Errorf("%v; update status: %w", err, setErr)
 		} else if !applied {
 			return "unknown", false, fmt.Errorf("account changed during refresh; result discarded: %w", err)
-		} else if status == "expired" {
-			a.invalidateProxyLease(latest.ID)
+		} else if status == "expired" || status == store.StatusSessionOnly {
+			if status == "expired" {
+				a.invalidateProxyLease(latest.ID)
+			}
 			a.clearKeepAliveRetry(latest.ID)
+			a.notifyOffline(latest, status, err)
 		}
 		return status, false, err
 	}
@@ -283,9 +351,11 @@ func (a *App) setAccountStatus(ctx context.Context, accountID int64, status stri
 		return err
 	}
 	if status == "expired" {
+		a.events.Emit("account.expired", eventlog.Fields{AccountID: accountID, Recent: a.events.Recent(accountID, deathContextWindow, deathContextMax)})
 		_ = a.db.InvalidateAccountSessions(ctx, accountID)
 		a.invalidateProxyLease(accountID)
 		a.clearKeepAliveRetry(accountID)
+		a.circuit.forget(accountID)
 	}
 	return nil
 }
@@ -375,15 +445,42 @@ func (a *App) accountRefreshAhead(ctx context.Context, accountID int64) (time.Du
 	return time.Duration(setting.RefreshAheadSeconds) * time.Second, nil
 }
 
-func (a *App) refreshCredentialsWithProxy(ctx context.Context, creds protocol.LoginBufferCredentials, proxyValue string, fallbackDirect bool) (protocol.LoginBufferCredentials, error) {
-	if proxyValue == "" {
-		return a.refreshCredentials(ctx, creds)
+func (a *App) refreshCredentialsWithProxy(ctx context.Context, creds protocol.LoginBufferCredentials, proxyValue string, fallbackDirect bool) (refreshed protocol.LoginBufferCredentials, err error) {
+	// The historical _auth route is an explicit AS compatibility policy, not
+	// a change to the QR credential's origin or to PCMgr's native renewal.
+	source := creds.RefreshBusinessID
+	legacy := a.cfg.ASRefreshMode == "legacy_auth" && (creds.Provider == "" || creds.Provider == "appstore") &&
+		(source == "" || source == "pc_yyb" || source == "pc_yyb_auth")
+	if legacy {
+		creds.RefreshBusinessID = "pc_yyb_auth"
+		defer func() {
+			if err == nil {
+				refreshed.RefreshBusinessID = source
+			}
+		}()
 	}
-	client, err := qr.NewClientWithProxy(a.cfg.RequestTimeout, proxyValue, fallbackDirect)
-	if err != nil {
-		return protocol.LoginBufferCredentials{}, err
+	refresh, checkLogin := a.refreshCredentials, a.checkLogin
+	if proxyValue != "" {
+		client, err := qr.NewClientWithProxy(a.cfg.RequestTimeout, proxyValue, fallbackDirect)
+		if err != nil {
+			return protocol.LoginBufferCredentials{}, err
+		}
+		refresh, checkLogin = client.LoginBuffers().RefreshCredentials, client.LoginBuffers().CheckLogin
 	}
-	return client.LoginBuffers().RefreshCredentials(ctx, creds)
+	refreshed, err = refresh(ctx, creds)
+	var rejected *protocol.RefreshRejectedError
+	if legacy && source != "pc_yyb_auth" && checkLogin != nil && errors.As(err, &rejected) && rejected.Code == -109 && ctx.Err() == nil {
+		// _auth wraps a rejected QR credential as an ambiguous -109. Without
+		// the official check-login (one request, as source mode does) a revoked
+		// account never reaches a conclusive WeChat code and retries forever.
+		// This is a check on the same egress, not the other refresh route.
+		checked, checkErr := checkLogin(ctx, creds)
+		if checkErr == nil {
+			return checked, nil
+		}
+		return protocol.LoginBufferCredentials{}, fmt.Errorf("%w; check login: %w", err, checkErr)
+	}
+	return refreshed, err
 }
 
 func (a *App) fetchUserInfoWithProxy(ctx context.Context, creds protocol.LoginBufferCredentials, proxyValue string, fallbackDirect bool) (map[string]any, error) {
@@ -398,6 +495,9 @@ func (a *App) fetchUserInfoWithProxy(ctx context.Context, creds protocol.LoginBu
 }
 
 func credentialsDueForRefresh(creds protocol.LoginBufferCredentials, now time.Time, ahead time.Duration) bool {
+	if creds.Provider == "ldplayer" || creds.Provider == "qbbrowser" && (!creds.QBBrowser.CanRefresh() || creds.ExpiresAt <= 0) {
+		return false
+	}
 	if creds.Provider == "pcmgr" {
 		// This is the native key's next renewal schedule, not an OAuth expiry.
 		// Applying the OAuth lead time would repeatedly rotate short intervals.

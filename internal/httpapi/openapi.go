@@ -64,7 +64,7 @@ func newOpenAPISpec() map[string]any {
 				"put": openAPIOperation([]string{"qr"}, "设置默认扫码渠道", nil,
 					jsonRequestBody(objectSchema([]string{"scope", "product"}, map[string]any{
 						"scope":   map[string]any{"type": "string", "enum": []string{"personal", "global"}},
-						"product": map[string]any{"type": "string", "enum": []string{"", "appstore", "pcmgr"}, "description": "个人空值表示跟随系统；global 仅管理员可修改。"},
+						"product": map[string]any{"type": "string", "enum": []string{"", "appstore", "pcmgr", "gameassist"}, "description": "个人空值表示跟随系统；global 仅管理员可修改。"},
 					})), defaulted(map[string]any{"200": jsonResponse("保存后的设置。", freeFormObjectSchema("生效渠道及管理权限。"))})),
 			},
 			"/qr": map[string]any{
@@ -151,9 +151,9 @@ func newOpenAPISpec() map[string]any {
 					[]string{"account-links"},
 					"生成一次性账号扫码授权链接",
 					nil,
-					jsonRequestBody(freeFormObjectSchema("kind=update 或 add；ref 为基础账号 ID/UIN/OpenID；ttl_seconds 可选，范围 60-604800。")),
+					jsonRequestBody(freeFormObjectSchema("kind=update 或 add；ref 为基础账号 ID/UIN/OpenID；ttl_seconds 可选，范围 60-604800。allow_multi_channel 默认 false，开启后同一微信可授权多个渠道，逐个保存并归组，点击 finish 或原有效期结束后关闭链接。product 为单渠道或初始渠道，单渠道 update 跨渠道需 confirm_switch=true。")),
 					defaulted(map[string]any{
-						"200": jsonResponse("授权链接。链接只返回一次，数据库仅保存其 SHA-256 哈希。", freeFormObjectSchema("url、expires_at、one_time。")),
+						"200": jsonResponse("授权链接。数据库用 SHA-256 校验令牌，并加密保存可恢复地址。", freeFormObjectSchema("url、expires_at、one_time、allow_multi_channel。")),
 					}),
 				),
 			},
@@ -171,7 +171,7 @@ func newOpenAPISpec() map[string]any {
 					[]string{"account-links"},
 					"为一次性授权链接创建二维码",
 					[]map[string]any{pathStringParam("token", "随机不可逆 bearer token。")},
-					jsonOptionalRequestBody(objectSchema(nil, map[string]any{"product": map[string]any{"type": "string", "enum": []string{"appstore", "pcmgr"}, "description": "更新链接锁定原渠道；新增链接可切换。"}})),
+					jsonOptionalRequestBody(objectSchema(nil, map[string]any{"product": map[string]any{"type": "string", "enum": []string{"appstore", "pcmgr", "gameassist"}, "description": "扫码渠道。多渠道链接按同一微信归组；单渠道更新切换需 confirm_switch。"}, "confirm_switch": map[string]any{"type": "boolean"}})),
 					defaulted(map[string]any{"200": jsonResponse("二维码会话。", refSchema("QRCreateResponse"))}),
 				),
 			},
@@ -193,14 +193,22 @@ func newOpenAPISpec() map[string]any {
 					defaulted(map[string]any{"200": jsonResponse("保存后的账号。", refSchema("AccountPublic"))}),
 				),
 			},
+			"/account-link/{token}/meta": map[string]any{
+				"get": openAPIOperation([]string{"account-links"}, "读取授权链接权限和已保存渠道", []map[string]any{pathStringParam("token", "授权链接令牌。")}, nil,
+					defaulted(map[string]any{"200": jsonResponse("渠道、有效期、allow_multi_channel 和 completed_channels；不返回凭据或 unionid。", freeFormObjectSchema("链接元数据。"))})),
+			},
+			"/account-link/{token}/finish": map[string]any{
+				"post": openAPIOperation([]string{"account-links"}, "结束多渠道授权并关闭链接", []map[string]any{pathStringParam("token", "授权链接令牌。")}, nil,
+					defaulted(map[string]any{"200": jsonResponse("至少已保存一个渠道后可以结束；已保存账号保持生效。", freeFormObjectSchema("completed=true。"))})),
+			},
 			"/accounts": map[string]any{
 				"get": openAPIOperation(
 					[]string{"accounts"},
 					"获取账号列表",
-					nil,
+					[]map[string]any{queryStringParam("include_members", "默认 false，每组返回可调用的主账号 ID，status 汇总组内最佳状态。true 返回全部渠道及各自真实状态，仅供管理；子 ID 不可直接调用协议。", false)},
 					nil,
 					defaulted(map[string]any{
-						"200": jsonResponse("已保存的账号列表。", arraySchema(refSchema("AccountPublic"))),
+						"200": jsonResponse("可见账号列表；按已保存状态选择组内可用授权，全部失效时仍保留一条状态记录。返回真实账号 ID，fleet_primary_id 指向原主账号；读取不发起上游刷新或取码。", arraySchema(refSchema("AccountPublic"))),
 					}),
 				),
 				"delete": openAPIOperation(
@@ -412,7 +420,7 @@ func newOpenAPISpec() map[string]any {
 			"/wx/oauth": map[string]any{
 				"post": openAPIOperation(
 					[]string{"oauth"},
-					"生成微信公众号网页授权链接",
+					"获取公众号网页授权 code：默认通过账号会话自动完成网页授权并返回真实 code（等价 /wx/h5code，H5 脚本免手工授权）；带 return_url_only=true 时退回旧行为，只生成授权链接",
 					nil,
 					jsonRequestBody(objectSchema([]string{"ref", "appid", "redirect_uri"}, map[string]any{
 						"ref":             map[string]any{"type": "string"},
@@ -423,7 +431,7 @@ func newOpenAPISpec() map[string]any {
 						"component_appid": map[string]any{"type": "string"},
 					})),
 					defaulted(map[string]any{
-						"200": jsonResponse("生成授权链接；当前 code 为 null 属正常状态，用户在微信内授权后 code 和 state 会回传到 redirect_uri。", freeFormObjectSchema("公众号网页授权结果")),
+						"200": jsonResponse("默认返回自动换取的网页授权 code（mode=authorization_code）；return_url_only=true 时生成授权链接、code 为 null，用户在微信内授权后 code 和 state 回传到 redirect_uri。", freeFormObjectSchema("公众号网页授权结果")),
 					}),
 				),
 			},
@@ -456,6 +464,34 @@ func newOpenAPISpec() map[string]any {
 					}),
 				),
 			},
+			"/wx/h5code": map[string]any{
+				"post": openAPIOperation(
+					[]string{"wxapp"},
+					"获取公众号网页授权 code（H5 OAuth 自动确认）",
+					nil,
+					jsonRequestBody(map[string]any{
+						"type":     "object",
+						"required": []string{"ref", "app_id"},
+						"properties": map[string]any{
+							"ref":    map[string]any{"type": "string", "description": "账号引用：数字 ID 或 @OpenID"},
+							"app_id": map[string]any{"type": "string", "description": "公众号 AppID"},
+							"payload": map[string]any{
+								"type":     "object",
+								"required": []string{"redirect_uri"},
+								"properties": map[string]any{
+									"redirect_uri": map[string]any{"type": "string", "description": "授权后微信回跳的业务地址，code 附加在它的 query 上"},
+									"scope":        map[string]any{"type": "string", "enum": []string{"snsapi_base", "snsapi_userinfo"}, "description": "默认 snsapi_base"},
+									"state":        map[string]any{"type": "string", "description": "可选；缺省自动生成并在响应中返回"},
+								},
+							},
+						},
+					}),
+					defaulted(map[string]any{
+						"200": jsonResponse("网页授权 code（回调地址与 state 严格校验后返回 result.code）。", refSchema("WxappResponse")),
+					}),
+				),
+			},
+			"/wxapp/getH5Code": wxAliasOperation("获取公众号网页授权 code（H5 OAuth 自动确认；/wx/h5code 兼容入口）", "WxappRequest", "WxappResponse"),
 			"/wx/qrcodeauth/{session_id}/image": map[string]any{
 				"get": openAPIOperation([]string{"qr"}, "获取兼容二维码图片", []map[string]any{pathStringParam("session_id", "二维码会话 ID。")}, nil,
 					defaulted(map[string]any{"200": imageResponse("二维码图片。")})),
@@ -514,7 +550,7 @@ func newOpenAPISpec() map[string]any {
 					"ok": map[string]any{"type": "boolean"},
 				}),
 				"QRCreateResponse": objectSchema([]string{"session_id", "status", "image_url"}, map[string]any{
-					"product":      map[string]any{"type": "string", "enum": []string{"appstore", "pcmgr"}},
+					"product":      map[string]any{"type": "string", "enum": []string{"appstore", "pcmgr", "gameassist"}},
 					"session_id":   map[string]any{"type": "string"},
 					"status":       map[string]any{"type": "string", "example": "pending"},
 					"image_url":    map[string]any{"type": "string", "example": "/qr/{session_id}/image"},
@@ -541,7 +577,7 @@ func newOpenAPISpec() map[string]any {
 					"redirect_url": map[string]any{"type": "string", "format": "uri"},
 				}),
 				"AccountPublic": objectSchema([]string{"id", "openid", "created_at", "updated_at"}, map[string]any{
-					"scan_product":              map[string]any{"type": "string", "enum": []string{"appstore", "pcmgr"}, "description": "账号原扫码渠道。"},
+					"scan_product":              map[string]any{"type": "string", "enum": []string{"appstore", "pcmgr", "gameassist"}, "description": "账号原扫码渠道。"},
 					"id":                        int64Schema(),
 					"openid":                    map[string]any{"type": "string"},
 					"uin":                       nullableInt64Schema(),
@@ -549,9 +585,9 @@ func newOpenAPISpec() map[string]any {
 					"nickname":                  nullableStringSchema("账号昵称。"),
 					"remark":                    nullableStringSchema("用户设置的账号备注。"),
 					"avatar":                    nullableStringSchema("本地头像路径或远程头像 URL。"),
-					"status":                    nullableStringSchema("账号状态。"),
+					"status":                    nullableStringSchema("alive / unknown / expired；session_only 表示授权拒绝、仅允许已有缓存会话，需重新扫码。"),
 					"refresh_token_observed_at": nullableInt64Schema(),
-					"rescan_recommended":        map[string]any{"type": "boolean", "description": "当前 refresh token 已连续使用约 25 天，建议重新扫码。"},
+					"rescan_recommended":        map[string]any{"type": "boolean", "description": "授权被拒绝或 refresh token 已连续使用约 25 天，建议重新扫码。"},
 					"last_checked_at":           nullableInt64Schema(),
 					"created_at":                int64Schema(),
 					"updated_at":                int64Schema(),
@@ -567,7 +603,7 @@ func newOpenAPISpec() map[string]any {
 					"upstream_errors": arraySchema(refSchema("UpstreamDiagnostic")),
 				}),
 				"UpstreamDiagnostic": objectSchema([]string{"stage", "upstream_code"}, map[string]any{
-					"stage":         map[string]any{"type": "string", "enum": []string{"shortlink_application", "shortlink_transport", "manual_auth", "login_buffer", "refresh_token", "check_login"}},
+					"stage":         map[string]any{"type": "string", "enum": []string{"shortlink_application", "shortlink_transport", "manual_auth", "native_autoauth_transport", "native_autoauth_application", "native_autoauth_business", "wx_login_transfer", "jslogin_business", "jslogin_result", "h5_oauth_business", "login_buffer", "refresh_token", "check_login"}},
 					"upstream_code": map[string]any{"type": "integer", "description": "已解析的业务拒绝码。"},
 					"wechat_code":   map[string]any{"type": "integer", "description": "业务消息中明确提供的已知微信拒绝码；不能从请求标识或网络错误猜测。"},
 				}),
@@ -587,7 +623,7 @@ func newOpenAPISpec() map[string]any {
 				}),
 				"ProxySpec": objectSchema(nil, map[string]any{
 					"protocol_proxy_mode":   map[string]any{"type": "string", "enum": []string{"account", "direct"}, "description": "新账号小程序调用出口，默认跟随账号连接模式；已有账号重扫保留原设置。"},
-					"product":               map[string]any{"type": "string", "enum": []string{"appstore", "pcmgr"}, "description": "扫码渠道；省略时使用个人或系统默认。"},
+					"product":               map[string]any{"type": "string", "enum": []string{"appstore", "pcmgr", "gameassist"}, "description": "扫码渠道；省略时使用个人或系统默认。"},
 					"mode":                  map[string]any{"type": "string", "enum": []string{"direct", "static", "api"}, "default": "direct"},
 					"proxy_type":            map[string]any{"type": "string", "enum": []string{"http", "socks5"}, "default": "http", "description": "http 使用 HTTP CONNECT。"},
 					"static_proxy":          map[string]any{"type": "string", "example": "user:pass@127.0.0.1:8080"},

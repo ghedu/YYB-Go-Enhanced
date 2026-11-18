@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"yyb_go/internal/pcmgr"
 	"yyb_go/internal/protocol"
 	"yyb_go/internal/store"
 )
@@ -79,6 +80,14 @@ func TestRecovery409IncludesSafeTypedDiagnostics(t *testing.T) {
 	}
 }
 
+func TestPCMgrDiagnosticsKeepTicketAndKeyRenewalDistinct(t *testing.T) {
+	err := errors.Join(&protocol.ShortlinkRejectedError{Code: -14}, &pcmgr.RPCError{Command: 20138, Code: 1}, &pcmgr.BufferRejectedError{Code: 1}, &pcmgr.RPCError{Command: 20042, Code: 2}, &pcmgr.RPCError{Command: 12345, Code: 3})
+	want := []upstreamDiagnostic{{Stage: "shortlink_application", UpstreamCode: -14}, {Stage: "pcmgr_login_buffer", UpstreamCode: 1}, {Stage: "pcmgr_key_renewal", UpstreamCode: 2}}
+	if !reflect.DeepEqual(credentialDiagnostics(err), want) {
+		t.Fatal("lost PCMgr recovery stage")
+	}
+}
+
 func TestDiagnosticsDoNotInferCodesFromTransportOrIdentifiers(t *testing.T) {
 	for _, err := range []error{
 		errors.New("proxy failed error 42007 private-token"),
@@ -96,6 +105,38 @@ func TestDiagnosticsDoNotInferCodesFromTransportOrIdentifiers(t *testing.T) {
 	}
 }
 
+func TestResponseDiagnosticsAreNotBusinessRejections(t *testing.T) {
+	for _, stage := range []string{"mmtls_records", "mmtls_decrypt", "session_payload"} {
+		err := &protocol.H5AuthorizationAttemptError{Cause: &protocol.ShortlinkResponseError{Stage: stage}}
+		out := httptest.NewRecorder()
+		writeProtocolCallError(out, err)
+		var response struct {
+			Data struct {
+				Stage    string               `json:"response_stage"`
+				Rejected bool                 `json:"request_rejected"`
+				Errors   []upstreamDiagnostic `json:"upstream_errors"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(out.Body.Bytes(), &response) != nil || out.Code != 502 || response.Data.Stage != stage || response.Data.Rejected || len(response.Data.Errors) != 0 {
+			t.Fatalf("response failure misreported: %s", out.Body.String())
+		}
+		if responseFailureStage(err) != stage || len(eventRejections(err)) != 0 {
+			t.Fatal("response failure was turned into a business rejection")
+		}
+	}
+	if responseFailureStage(&protocol.ShortlinkResponseError{Stage: "private-response"}) != "" {
+		t.Fatal("unknown response stage copied into diagnostics")
+	}
+}
+
+func TestTransferBusinessDiagnosticPreservesStage(t *testing.T) {
+	err := &protocol.LoginCodeRejectedError{Stage: "wx_login_transfer", Code: -12028}
+	want := []upstreamDiagnostic{{Stage: "wx_login_transfer", UpstreamCode: -12028}}
+	if got := credentialDiagnostics(err); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected transfer diagnostic: %+v", got)
+	}
+}
+
 func TestRefreshOutIncludesCurrentBusinessCodes(t *testing.T) {
 	acc := &store.WechatAccount{ID: 1}
 	err := &protocol.RefreshRejectedError{Code: 42002, Operation: "refresh_token"}
@@ -103,5 +144,15 @@ func TestRefreshOutIncludesCurrentBusinessCodes(t *testing.T) {
 	want := []upstreamDiagnostic{{Stage: "refresh_token", UpstreamCode: 42002}}
 	if !reflect.DeepEqual(out["upstream_errors"], want) {
 		t.Fatal("refresh response lost typed upstream code")
+	}
+}
+
+func TestNativeDiagnosticsKeepLayerAndNeverCopyUnknownStage(t *testing.T) {
+	err := errors.Join(&protocol.ShortlinkRejectedError{Code: -14},
+		&protocol.AutoAuthRejectedError{Stage: "business", Code: -13},
+		&protocol.AutoAuthRejectedError{Stage: "private-identifier", Code: 1})
+	want := []upstreamDiagnostic{{Stage: "shortlink_application", UpstreamCode: -14}, {Stage: "native_autoauth_business", UpstreamCode: -13}}
+	if !reflect.DeepEqual(credentialDiagnostics(err), want) {
+		t.Fatal("native diagnostic lost layer or exposed arbitrary stage")
 	}
 }

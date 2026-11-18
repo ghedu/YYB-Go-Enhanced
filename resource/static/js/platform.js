@@ -1,6 +1,7 @@
 (() => {
   const pages = {
     "/maintenance": ["系统维护", "版本更新与重启"],
+    "/logs": ["运行日志", "服务事件与授权诊断"],
     "/": ["我的控制台", "账号与能力调用"],
     "/scan": ["添加账号", "微信授权"],
     "/proxies": ["代理设置", "账号网络出口"],
@@ -47,6 +48,7 @@
       ["/account-links", "link", "已激活短链接", true, true],
       ["/users", "users", "用户管理", false, true],
       ["/maintenance", "settings", "系统维护", false, true],
+      ["/logs", "logs", "运行日志", false, true],
       ["/settings", "settings", "个人设置", true, false]
     ]}
   ];
@@ -70,7 +72,7 @@
     <section class="platform-stage">
       <header class="platform-topbar">
         <div style="display:flex;align-items:center;gap:12px;min-width:0"><button class="platform-menu" id="platformMenu" type="button" aria-label="打开导航">☰</button><div class="platform-page-context"><div class="platform-breadcrumb">YYB Go / ${current[1]}</div><div class="platform-page-title">${current[0]}</div></div></div>
-        <div class="platform-user"><button class="platform-build" id="platformBuild" type="button" aria-label="当前版本读取中，点击检查更新" aria-haspopup="dialog" aria-controls="platformUpdateDialog" title="检查版本与更新"><span>当前版本</span><strong>读取中</strong></button><div class="platform-user-copy"><strong id="platformUserName">正在读取</strong><span id="platformUserRole">当前用户</span></div><span class="platform-avatar" id="platformAvatar">Y</span></div>
+        <div class="platform-user"><button class="platform-skin" id="platformSkin" type="button"></button><button class="platform-build" id="platformBuild" type="button" aria-label="当前版本读取中，点击检查更新" aria-haspopup="dialog" aria-controls="platformUpdateDialog" title="检查版本与更新"><span>当前版本</span><strong>读取中</strong></button><div class="platform-user-copy"><strong id="platformUserName">正在读取</strong><span id="platformUserRole">当前用户</span></div><span class="platform-avatar" id="platformAvatar">Y</span></div>
       </header>
       <div class="platform-main"></div>
     </section>
@@ -90,6 +92,26 @@
   shell.querySelector(".platform-main").appendChild(main);
   document.body.classList.add("platform-ready");
 
+  // Skins: the classic look stays the default; the clean skin is opt-in per browser.
+  const skinNames = { classic: "经典", clean: "清爽" };
+  const skinIcon = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.7 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1a1.6 1.6 0 0 1 1.7-1.7H17c3 0 5.5-2.5 5.5-5.5C22 6 17.5 2 12 2z"/></svg>`;
+  const currentSkin = () => document.documentElement.dataset.skin === "clean" ? "clean" : "classic";
+  const skinButton = document.getElementById("platformSkin");
+  const showSkin = skin => {
+    if (skin === "clean") document.documentElement.dataset.skin = "clean";
+    else delete document.documentElement.dataset.skin;
+    skinButton.innerHTML = `${skinIcon}<span>皮肤：${skinNames[skin]}</span>`;
+    skinButton.setAttribute("aria-label", `切换皮肤，当前：${skinNames[skin]}`);
+    skinButton.title = `切换到${skinNames[skin === "clean" ? "classic" : "clean"]}皮肤`;
+  };
+  skinButton.onclick = () => {
+    const next = currentSkin() === "clean" ? "classic" : "clean";
+    try { localStorage.setItem("yyb-skin", next); } catch {}
+    showSkin(next);
+  };
+  window.addEventListener("storage", event => { if (event.key === "yyb-skin") showSkin(event.newValue === "clean" ? "clean" : "classic"); });
+  showSkin(currentSkin());
+
   const menu = document.getElementById("platformMenu");
   const sidebar = shell.querySelector(".platform-sidebar");
   const mobileNav = matchMedia("(max-width: 860px)");
@@ -104,6 +126,36 @@
     sidebar.inert = mobileNav.matches;
     if (restore && mobileNav.matches) menu.focus();
   };
+  // These navigation entries are views of the same workspace. Reloading the
+  // document silently resets the account, target AppID and pending request.
+  const focusWorkspace = () => {
+    if (location.pathname !== "/") return;
+    const focus = new URLSearchParams(location.search).get("focus");
+    const context = {accounts:["我的微信账号", "账号与有效期"], test:["接口测试", "协议能力调用"]}[focus] || pages["/"];
+    shell.querySelector(".platform-page-title").textContent = context[0];
+    shell.querySelector(".platform-breadcrumb").textContent = `YYB Go / ${context[1]}`;
+    shell.querySelectorAll(".platform-nav a").forEach(link => {
+      if (isActive(link.getAttribute("href"))) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+    const target = focus === "accounts" ? document.getElementById("accountWorkspace")
+      : focus === "test" ? document.getElementById("callWorkspace") : main;
+    target?.scrollIntoView({block:"start"});
+  };
+  sidebar.addEventListener("click", event => {
+    const link = event.target.closest("a");
+    if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey
+      || link.target || link.hasAttribute("download") || location.pathname !== "/") return;
+    const target = new URL(link.href);
+    if (target.origin !== location.origin || target.pathname !== "/") return;
+    const ref = new URLSearchParams(location.search).get("ref");
+    if (ref) target.searchParams.set("ref", ref);
+    event.preventDefault();
+    if (target.href !== location.href) history.pushState(null, "", target.pathname + target.search + target.hash);
+    closeNav();
+    focusWorkspace();
+  });
+  window.addEventListener("popstate", focusWorkspace);
   menu.onclick = () => {
     if (document.body.classList.contains("platform-nav-open")) return closeNav();
     document.body.classList.add("platform-nav-open");

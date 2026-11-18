@@ -18,6 +18,44 @@ import (
 	"yyb_go/internal/store"
 )
 
+func TestLDPlayerRejectedTicketIsNotReplayed(t *testing.T) {
+	for _, withSession := range []bool{false, true} {
+		t.Run(fmt.Sprint(withSession), func(t *testing.T) {
+			app := newKeepAliveTestApp(t)
+			defer app.Close()
+			ctx := context.Background()
+			acc := insertKeepAliveTestAccount(t, app, "synthetic-ldplayer", time.Now().Add(time.Hour))
+			acc.Credentials["provider"] = "ldplayer"
+			if err := app.db.SetAccountCredential(ctx, acc.ID, acc.LoginBuffer, acc.Credentials); err != nil {
+				t.Fatal(err)
+			}
+			acc, _ = app.db.GetAccount(ctx, acc.ID)
+			if withSession {
+				putEligibleSession(t, app, acc)
+			}
+			app.fetchLoginBuffer = func(context.Context, protocol.LoginBufferCredentials) (string, error) {
+				t.Fatal("rejected ticket fetched again")
+				return "", nil
+			}
+			_, err := app.invokeWXApp(ctx, acc, "wx-synthetic", nil, func(context.Context, *store.WechatAccount, string, map[string]any, string, bool) (map[string]any, error) {
+				return nil, &protocol.ManualAuthRejectedError{Code: -10}
+			})
+			var first *protocol.ManualAuthRejectedError
+			if !errors.As(err, &first) {
+				t.Fatal("first rejection lost")
+			}
+			got, _ := app.db.GetAccount(ctx, acc.ID)
+			want := "expired"
+			if withSession {
+				want = store.StatusSessionOnly
+			}
+			if accountStatus(got) != want || got.LoginBuffer != "" {
+				t.Fatal("rejected ticket still eligible for login")
+			}
+		})
+	}
+}
+
 func TestPCMgrTicketRefusalDoesNotRotateKeyOnEveryCall(t *testing.T) {
 	app := newKeepAliveTestApp(t)
 	defer app.Close()
@@ -42,6 +80,67 @@ func TestPCMgrTicketRefusalDoesNotRotateKeyOnEveryCall(t *testing.T) {
 	after, _ := json.Marshal(stored.Credentials)
 	if err != nil || accountStatus(stored) != "alive" || string(before) != string(after) || stored.LoginBuffer != acc.LoginBuffer {
 		t.Fatal("ticket failure changed account authorization")
+	}
+}
+
+func TestFailedCodeSessionRepairDoesNotRotateCredentials(t *testing.T) {
+	app := newKeepAliveTestApp(t)
+	defer app.Close()
+	acc := insertKeepAliveTestAccount(t, app, "synthetic-repair-refusal", time.Now().Add(time.Hour))
+	app.refreshCredentials = func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+		t.Fatal("failed candidate repair entered OAuth recovery")
+		return protocol.LoginBufferCredentials{}, nil
+	}
+	refusal := &pcmgr.BufferRejectedError{Code: 1}
+	_, err := app.invokeWXApp(context.Background(), acc, "wx-test", nil, func(context.Context, *store.WechatAccount, string, map[string]any, string, bool) (map[string]any, error) {
+		return nil, &protocol.CodeSessionRecoveryError{Cause: errors.Join(&protocol.ShortlinkRejectedError{Code: -14}, refusal)}
+	})
+	if !errors.Is(err, refusal) {
+		t.Fatal("candidate refusal diagnostic lost")
+	}
+	stored, _ := app.db.GetAccount(context.Background(), acc.ID)
+	if !stored.SameAuthorization(acc) || accountStatus(stored) != "alive" {
+		t.Fatal("candidate refusal changed authorization")
+	}
+}
+
+func TestCodeRepairAccessRejectionRefreshesOnce(t *testing.T) {
+	app := newKeepAliveTestApp(t)
+	defer app.Close()
+	ctx := context.Background()
+	acc := insertKeepAliveTestAccount(t, app, "code-repair-access", time.Now().Add(time.Hour))
+	refreshes, calls, fetches := 0, 0, 0
+	app.fetchLoginBuffer = func(_ context.Context, creds protocol.LoginBufferCredentials) (string, error) {
+		fetches++
+		if refreshes != 1 || creds.AccessToken != "rotated-access" {
+			t.Fatal("already rejected ticket fetch was repeated before credential refresh")
+		}
+		return "rotated-ticket", nil
+	}
+	app.refreshCredentials = func(_ context.Context, creds protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+		refreshes++
+		creds.AccessToken = "rotated-access"
+		creds.RefreshToken = "rotated-refresh"
+		creds.ExpiresAt = time.Now().Add(2 * time.Hour).Unix()
+		return creds, nil
+	}
+	result, err := app.invokeWXApp(ctx, acc, "wx-target", nil, func(_ context.Context, used *store.WechatAccount, _ string, _ map[string]any, _ string, _ bool) (map[string]any, error) {
+		calls++
+		if calls == 1 {
+			return nil, &protocol.CodeSessionRecoveryError{Cause: errors.Join(
+				&protocol.ShortlinkRejectedError{Code: -14},
+				&protocol.ManualAuthRejectedError{Code: -10},
+				&protocol.CodeCredentialRecoveryError{Cause: &protocol.LoginBufferRejectedError{Code: -101}},
+			)}
+		}
+		stored, getErr := app.db.GetAccount(ctx, acc.ID)
+		if getErr != nil || stored.Credentials["accesstoken"] != "rotated-access" || used.Credentials["refreshtoken"] != "rotated-refresh" {
+			t.Fatal("retry occurred before refreshed credentials were persisted")
+		}
+		return map[string]any{"code": "synthetic-code"}, nil
+	})
+	if err != nil || result["code"] != "synthetic-code" || calls != 2 || refreshes != 1 || fetches != 1 {
+		t.Fatalf("calls=%d refreshes=%d fetches=%d err=%v", calls, refreshes, fetches, err)
 	}
 }
 

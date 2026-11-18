@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +22,8 @@ import (
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 
 	"yyb_go/internal/auth"
+	"yyb_go/internal/eventlog"
+	"yyb_go/internal/oauth"
 	"yyb_go/internal/pcmgr"
 	"yyb_go/internal/protocol"
 	"yyb_go/internal/proxysource"
@@ -43,6 +46,8 @@ type Config struct {
 	QRSessionTTL      time.Duration
 	KeepAliveInterval time.Duration
 	KeepAliveAhead    time.Duration
+	ASRefreshMode     string
+	DeviceIdentity    string
 	QingLongType      string
 	QingLongURL       string
 	QingLongClientID  string
@@ -62,9 +67,58 @@ type Config struct {
 	CookieSecure    bool
 	EnablePCLogin   bool
 	SessionDuration time.Duration
+
+	// NotifyChannel/Token/Topic configure the operator's offline notices.
+	// Accounts with a script push channel also notify that channel unless
+	// DisableAccountPushNotify is set.
+	NotifyChannel            string
+	NotifyToken              string
+	NotifyTopic              string
+	DisableAccountPushNotify bool
+
+	// DisableCircuitBreaker turns off the local target/session hold-off that
+	// stops repeating an upstream-rejected request.
+	DisableCircuitBreaker bool
+
+	// CodeMinGap spaces the upstream requests of one account; zero turns
+	// pacing off. CodeMaxWait is the longest a request queues for its slot
+	// before it is refused locally. tuning.json beside the database overrides
+	// both without a restart.
+	CodeMinGap  time.Duration
+	CodeMaxWait time.Duration
+
+	// LoginBudget caps the OAuth-layer calls (new login tickets, forced
+	// refreshes) that business traffic may cause per account inside
+	// LoginWindow; zero disables it. tuning.json overrides both at run time.
+	LoginBudget int
+	LoginWindow time.Duration
+
+	// FreshSessionWindow is how long after a successful code a -14 is treated as
+	// the AppID's own refusal and not repaired with a new login. Zero keeps the
+	// default (protocol.DefaultFreshSessionWindow), so a Config that does not
+	// set it behaves as before; a negative value switches the guard off.
+	// tuning.json overrides it at run time.
+	FreshSessionWindow time.Duration
+
+	// CodeDenyAppIDs adds AppIDs that code requests refuse on top of the
+	// built-in website-application AppIDs; CodeAllowAppIDs lifts a refusal and
+	// wins over both lists.
+	CodeDenyAppIDs  []string
+	CodeAllowAppIDs []string
+
+	// DisableDynamicAppIDDeny turns off the learned deny list: an AppID whose
+	// wx.login code request reaches the upstream and comes back without a code
+	// is otherwise denied for every account and remembered across restarts.
+	DisableDynamicAppIDDeny bool
+
+	// CodeDynamicDenyThreshold is how many distinct accounts must fail an
+	// AppID before it is denied (a fixed total of failures denies it too, so
+	// single-account deployments are covered); zero keeps the default of two.
+	CodeDynamicDenyThreshold int
 }
 
 type App struct {
+	events             *eventlog.Logger
 	updates            *updateChecker
 	cfg                Config
 	resources          resources
@@ -72,11 +126,21 @@ type App struct {
 	pool               *protocol.Pool
 	qr                 *qr.Client
 	refreshCredentials func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error)
+	// oauthH5Invoke lets tests stub the web-authorize call behind the
+	// /wx/oauth auto-exchange; nil means the real /wx/h5code invoke.
+	oauthH5Invoke      wxappCall
+	checkLogin         func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error)
 	fetchLoginBuffer   func(context.Context, protocol.LoginBufferCredentials) (string, error)
 	exchangeAuthCode   func(context.Context, string) (protocol.LoginBufferResult, error)
 	fetchUserInfo      func(context.Context, protocol.LoginBufferCredentials) (map[string]any, error)
+	prepareScanSession func(context.Context, *store.WechatAccount, string, bool) error
 	qinglong           *qingLongClient
 	auth               *auth.Store
+	notifier           *offlineNotifier
+	circuit            *circuitBreaker
+	appIDs             *appIDPolicy
+	dynamicAppIDs      *dynamicAppIDDeny
+	pacer              *accountPacer
 
 	mu                sync.Mutex
 	qrSessions        map[string]*qrLoginSession
@@ -108,6 +172,33 @@ var swaggerDocsHandler = httpSwagger.Handler(
 )
 
 func NewApp(cfg Config) (*App, error) {
+	cfg.ASRefreshMode = strings.ToLower(strings.TrimSpace(cfg.ASRefreshMode))
+	switch cfg.ASRefreshMode {
+	case "", "legacy_auth":
+		cfg.ASRefreshMode = "legacy_auth"
+	case "source":
+	default:
+		return nil, errors.New("YYB_APPSTORE_REFRESH_MODE must be source or legacy_auth")
+	}
+	cfg.DeviceIdentity = strings.ToLower(strings.TrimSpace(cfg.DeviceIdentity))
+	switch cfg.DeviceIdentity {
+	case "", protocol.DeviceIdentityStable:
+		cfg.DeviceIdentity = protocol.DeviceIdentityStable
+	case protocol.DeviceIdentityRandom:
+	default:
+		return nil, errors.New("YYB_DEVICE_IDENTITY must be stable or random")
+	}
+	cfg.NotifyChannel = strings.ToLower(strings.TrimSpace(cfg.NotifyChannel))
+	cfg.NotifyToken = strings.TrimSpace(cfg.NotifyToken)
+	cfg.NotifyTopic = strings.TrimSpace(cfg.NotifyTopic)
+	switch {
+	case cfg.NotifyChannel == "" || cfg.NotifyChannel == "none":
+		cfg.NotifyChannel = ""
+	case !validPushChannel(cfg.NotifyChannel):
+		return nil, errors.New("YYB_NOTIFY_CHANNEL must be serverchan, pushplus or qywx")
+	case cfg.NotifyToken == "":
+		return nil, errors.New("YYB_NOTIFY_TOKEN is required when YYB_NOTIFY_CHANNEL is set")
+	}
 	if cfg.ResourceRoot == "" {
 		cfg.ResourceRoot = filepath.Join(".", "resource")
 	}
@@ -174,8 +265,16 @@ func NewApp(cfg Config) (*App, error) {
 	poolCfg := protocol.DefaultConfig()
 	poolCfg.SessionTTL = cfg.SessionTTL
 	poolCfg.ShortlinkTimeout = cfg.RequestTimeout
+	poolCfg.DeviceIdentity = cfg.DeviceIdentity
+	// Zero disables the login budget, so a Config that does not set it (tests,
+	// embedders) keeps the previous behaviour; main supplies the defaults.
+	poolCfg.LoginBudget = cfg.LoginBudget
+	poolCfg.LoginWindow = cfg.LoginWindow
+	poolCfg.FreshSessionWindow = cfg.FreshSessionWindow
 	pool := protocol.NewPool(poolCfg, db)
 	qrClient := qr.NewClient(cfg.RequestTimeout)
+	// The traffic limiter's configured values; tuning.json may override them at run time.
+	trafficSettings := pacingSettings{MinGap: cfg.CodeMinGap, MaxWait: cfg.CodeMaxWait, LoginBudget: cfg.LoginBudget, LoginWindow: cfg.LoginWindow, FreshWindow: protocol.EffectiveFreshWindow(cfg.FreshSessionWindow)}
 	app := &App{
 		updates:            newUpdateChecker(cfg.UpdateProxy, cfg.UpdateVersionURL),
 		cfg:                cfg,
@@ -184,10 +283,16 @@ func NewApp(cfg Config) (*App, error) {
 		pool:               pool,
 		qr:                 qrClient,
 		refreshCredentials: qrClient.LoginBuffers().RefreshCredentials,
+		checkLogin:         qrClient.LoginBuffers().CheckLogin,
 		fetchLoginBuffer:   qrClient.LoginBuffers().FetchLoginBuffer,
 		exchangeAuthCode:   qrClient.GetLoginBufferFromCode,
 		fetchUserInfo:      qrClient.LoginBuffers().FetchUserInfo,
 		qinglong:           newQingLongClient(cfg.QingLongType, cfg.QingLongURL, cfg.QingLongClientID, cfg.QingLongSecret, cfg.RequestTimeout),
+		notifier:           newOfflineNotifier(offlineNotifyTimeout),
+		circuit:            newCircuitBreaker(defaultCircuitConfig()),
+		appIDs:             newAppIDPolicy(cfg.CodeDenyAppIDs, cfg.CodeAllowAppIDs, db),
+		dynamicAppIDs:      newDynamicAppIDDeny(db, cfg.CodeDynamicDenyThreshold, cfg.CodeAllowAppIDs, cfg.DisableDynamicAppIDDeny),
+		pacer:              newAccountPacer(filepath.Join(res.DB, "tuning.json"), trafficSettings),
 		qrSessions:         map[string]*qrLoginSession{},
 		quickSessions:      map[string]quickLoginSession{},
 		loginAttempts:      map[string]loginAttempt{},
@@ -195,6 +300,12 @@ func NewApp(cfg Config) (*App, error) {
 		proxyLeases:        map[int64]accountProxyLease{},
 		proxyLeaseLocks:    map[int64]chan struct{}{},
 		keepAliveRetryAt:   map[int64]time.Time{},
+	}
+	// tuning.json changes the login budget and the fresh-session guard of the
+	// running pool without a restart.
+	app.pacer.onChange = func(s pacingSettings) {
+		pool.SetLoginBudget(s.LoginBudget, s.LoginWindow)
+		pool.SetFreshSessionWindow(s.FreshWindow)
 	}
 	authDriver, authDSN, err := cfg.AuthDatabase()
 	if err != nil {
@@ -216,6 +327,16 @@ func NewApp(cfg Config) (*App, error) {
 		}
 		app.auth = authStore
 	}
+	app.events, err = eventlog.New(db)
+	if err != nil {
+		if app.auth != nil {
+			_ = app.auth.Close()
+		}
+		_ = db.Close()
+		return nil, err
+	}
+	pool.SetEventLogger(app.events)
+	app.events.Emit("system.started", eventlog.Fields{})
 	app.startKeepAlive()
 	app.startAccountLinkCleanup()
 	return app, nil
@@ -233,7 +354,12 @@ func (a *App) Close() error {
 	if a.accountLinkCancel != nil {
 		a.stopAccountLinkCleanup()
 	}
+	// Offline notices are bounded by offlineNotifyTimeout and may still read
+	// the account's push setting; finish them before closing the database.
+	a.notifier.wait()
 	if a.db != nil {
+		a.events.Emit("system.stopped", eventlog.Fields{})
+		a.events.Close()
 		if a.auth != nil {
 			_ = a.auth.Close()
 		}
@@ -248,7 +374,7 @@ func (a *App) Handler() http.Handler {
 	}
 
 	router := gin.New()
-	router.Use(gin.Logger(), gin.Recovery())
+	router.Use(a.logRequests(), gin.Logger(), gin.Recovery())
 
 	router.Any("/login", gin.WrapF(a.handleLogin))
 	router.Any("/register", gin.WrapF(a.handleRegister))
@@ -276,10 +402,13 @@ func (a *App) Handler() http.Handler {
 		c.Next()
 	})
 	protocolRoutes.Any("/wx/oauth", gin.WrapF(a.handlePublicOAuth))
+	protocolRoutes.Any("/api/qbbrowser/token", gin.WrapF(a.handleQBBrowserToken))
 	protocolRoutes.Any("/wxapp/getCode", gin.WrapF(a.handleGetCode))
 	protocolRoutes.Any("/wxapp/getPhoneNumber", gin.WrapF(a.handleGetPhoneNumber))
 	protocolRoutes.Any("/wxapp/operateWxData", gin.WrapF(a.handleOperateWXData))
 	protocolRoutes.Any("/wx/code", gin.WrapF(a.handleWXCodeAlias))
+	protocolRoutes.Any("/wx/h5code", gin.WrapF(a.handleH5Code))
+	protocolRoutes.Any("/wxapp/getH5Code", gin.WrapF(a.handleH5CodeAlias))
 	protocolRoutes.Any("/wx/getuserinfo", gin.WrapF(a.handleWXGetUserInfo))
 	protocolRoutes.Any("/wx/encryptkey", gin.WrapF(a.handleWXEncryptKey))
 	protocolRoutes.Any("/wx/getlatestuserkey", gin.WrapF(a.handleWXLatestUserKey))
@@ -308,10 +437,20 @@ func (a *App) Handler() http.Handler {
 	router.Any("/api/auth/me", gin.WrapF(a.handleAuthMe))
 	router.GET("/api/version", gin.WrapF(a.handleVersion))
 	router.GET("/maintenance", gin.WrapF(a.handleMaintenancePage))
+	router.GET("/logs", gin.WrapF(a.handleSystemLogsPage))
+	router.GET("/api/system-logs", gin.WrapF(a.handleSystemLogs))
 	router.GET("/api/maintenance", gin.WrapF(a.handleMaintenance))
 	router.POST("/api/maintenance", gin.WrapF(a.handleMaintenance))
 	router.Any("/api/auth/profile", gin.WrapF(a.handleProfile))
 	router.Any("/api/scan-settings", gin.WrapF(a.handleScanSettings))
+	router.Any("/api/circuit-settings", gin.WrapF(a.handleCircuitSettings))
+	router.Any("/accounts/circuit-settings", gin.WrapF(a.handleCircuitSettings))
+	router.Any("/api/scan-channels", gin.WrapF(a.handleScanChannels))
+	router.Any("/api/appid-deny", gin.WrapF(a.handleAppIDDeny))
+	router.Any("/api/fleet", gin.WrapF(a.handleFleetAPI))
+	router.Any("/api/fleet/bind-many", gin.WrapF(a.handleFleetBindMany))
+	router.Any("/api/fleet/dissolve", gin.WrapF(a.handleFleetDissolve))
+	router.Any("/api/runtime-settings", gin.WrapF(a.handleRuntimeSettings))
 	router.Any("/api/auth/password", gin.WrapF(a.handlePassword))
 	router.Any("/api/auth/sessions", gin.WrapF(a.handleSessions))
 	router.Any("/api/auth/users", gin.WrapF(a.handleUsers))
@@ -399,6 +538,7 @@ func (a *App) handleScan(w http.ResponseWriter, r *http.Request) {
 	}
 	// Desktop-WeChat authorization is experimental and remains opt-in.
 	html := strings.ReplaceAll(string(data), "__YYB_PC_LOGIN_ENABLED__", fmt.Sprintf("%t", a.cfg.EnablePCLogin))
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(html))
 }
@@ -471,7 +611,8 @@ func (a *App) handleQRRoot(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	a.qrSessions[img.Session.ID] = &qrLoginSession{
 		Session: img.Session, Client: client, ProxySpec: proxySpec, ProxyIn: normalizedBody,
-		ImageBytes: append([]byte(nil), img.ImageBytes...),
+		ImageBytes:     append([]byte(nil), img.ImageBytes...),
+		DeferPanelSync: r.URL.Query().Get("panel_sync") == "defer",
 	}
 	keep := make(map[string]bool, len(a.qrSessions))
 	for sid := range a.qrSessions {
@@ -624,8 +765,16 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "保存账号代理失败: "+err.Error())
 			return
 		}
-		a.autoSyncAfterScan(acc)
 		dropAfterConfirm = true
+		if err := a.activateScannedAccount(r.Context(), acc); err != nil {
+			writeProtocolCallError(w, err)
+			return
+		}
+		if login.DeferPanelSync {
+			a.autoSyncAfterScanLater(acc, deferredPanelSyncDelay)
+		} else {
+			a.autoSyncAfterScan(acc)
+		}
 		writeJSON(w, http.StatusOK, acc.Public())
 	default:
 		writeError(w, http.StatusNotFound, "qr session not found")
@@ -644,6 +793,10 @@ func (a *App) handleAccountsRoot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		accounts, ok := accountListForRequest(w, r, accounts)
+		if !ok {
+			return
+		}
 		out := make([]store.AccountPublic, 0, len(accounts))
 		for _, acc := range accounts {
 			out = append(out, acc.Public())
@@ -659,7 +812,7 @@ func (a *App) handleAccountsRoot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, "青龙关联数据清理失败，本地账号未删除："+err.Error())
 			return
 		}
-		if err := a.db.DeleteAccount(r.Context(), acc.ID); err != nil {
+		if err := a.deleteAccountWithOwner(r.Context(), acc.ID); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -751,35 +904,73 @@ func (a *App) handleGetCode(w http.ResponseWriter, r *http.Request) {
 	if !acceptWXAppRoute(w, r, "/wxapp/getCode") {
 		return
 	}
-	a.callWXApp(w, r, false, a.invokeGetCode)
+	a.callWXApp(w, withWXOperation(r, eventlog.OpGetCode), false, a.invokeGetCode)
 }
 
 func (a *App) handleWXCodeAlias(w http.ResponseWriter, r *http.Request) {
 	if !acceptWXAppRoute(w, r, "/wx/code") {
 		return
 	}
-	a.callWXApp(w, r, false, a.invokeGetCode)
+	a.callWXApp(w, withWXOperation(r, eventlog.OpGetCode), false, a.invokeGetCode)
+}
+
+// handleH5Code serves POST /wx/h5code: an official-account web OAuth code
+// fetched over the account's own YYB session, for scripts that need the code a
+// WeChat authorization page appends to their redirect_uri. A wx.login code
+// request with these AppIDs returns nothing and costs the account its
+// authorization, so H5 scripts must use this route instead.
+func (a *App) handleH5Code(w http.ResponseWriter, r *http.Request) {
+	if !acceptWXAppRoute(w, r, "/wx/h5code") {
+		return
+	}
+	a.callWXApp(w, withWXOperation(r, eventlog.OpH5Code), false, a.invokeH5Code)
+}
+
+func (a *App) handleH5CodeAlias(w http.ResponseWriter, r *http.Request) {
+	if !acceptWXAppRoute(w, r, "/wxapp/getH5Code") {
+		return
+	}
+	a.callWXApp(w, withWXOperation(r, eventlog.OpH5Code), false, a.invokeH5Code)
+}
+
+// Empty codes can be account-wide failures. Count distinct primary groups,
+// never several channel identities of one WeChat as independent evidence.
+// Learning only creates a temporary hold; an explicit allowance always wins.
+func (a *App) learnDeniedAppID(acc *store.WechatAccount, appID string, callErr error) {
+	if !errors.Is(callErr, protocol.ErrLoginCodeUnavailable) || a.appIDs.isAllowed(appID) {
+		return
+	}
+	groupID := acc.ID
+	if primary := fleetPrimaryOf(acc); primary > 0 {
+		groupID = primary
+	}
+	denied := a.dynamicAppIDs.recordStrike(appID, groupID)
+	if !denied {
+		return
+	}
+	log.Printf("protocol: app id=%s temporarily deferred after repeated empty codes (account id=%d); next normal request may recheck after cooldown", appID, acc.ID)
+	a.events.Emit("protocol.appid_dynamic_denied", eventlog.ForAccount(acc).WithTarget(appID, eventlog.OpGetCode, ""))
 }
 
 func (a *App) handleGetPhoneNumber(w http.ResponseWriter, r *http.Request) {
 	if !acceptWXAppRoute(w, r, "/wxapp/getPhoneNumber") {
 		return
 	}
-	a.callWXApp(w, r, false, a.invokeGetPhoneNumber)
+	a.callWXApp(w, withWXOperation(r, eventlog.OpGetPhoneNumber), false, a.invokeGetPhoneNumber)
 }
 
 func (a *App) handleWXPhoneAlias(w http.ResponseWriter, r *http.Request) {
 	if !acceptWXAppRoute(w, r, "/wx/getphonenumber") {
 		return
 	}
-	a.callWXApp(w, r, false, a.invokeGetPhoneNumber)
+	a.callWXApp(w, withWXOperation(r, eventlog.OpGetPhoneNumber), false, a.invokeGetPhoneNumber)
 }
 
 func (a *App) handleOperateWXData(w http.ResponseWriter, r *http.Request) {
 	if !acceptWXAppRoute(w, r, "/wxapp/operateWxData") {
 		return
 	}
-	a.callWXApp(w, r, true, a.invokeOperateWXData)
+	a.callWXApp(w, withWXOperation(r, eventlog.OpOperateWXData), true, a.invokeOperateWXData)
 }
 
 func (a *App) handleWXEncryptKey(w http.ResponseWriter, r *http.Request) {
@@ -840,6 +1031,8 @@ func (a *App) handleNamedWXOperation(w http.ResponseWriter, r *http.Request, pat
 		case strings.Contains(err.Error(), " is required"):
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
+		case writeIfCircuitOpen(w, err):
+			return
 		}
 		writeProtocolCallError(w, err)
 		return
@@ -864,7 +1057,7 @@ func (a *App) invokeNamedWXOperation(ctx context.Context, body wxappRequest, api
 	if apiName == encryptKeyOperation {
 		body.Payload = normalizeEncryptKeyPayload(body.Payload)
 	}
-	result, err := a.invokeWXApp(ctx, acc, body.AppID, body.Payload, a.invokeOperateWXData)
+	result, err := a.invokeWithFleet(withWXOperationContext(ctx, eventlog.OpOperateWXData), acc, body.AppID, body.Payload, a.invokeOperateWXData)
 	if err != nil {
 		return nil, err
 	}
@@ -933,6 +1126,12 @@ func (a *App) handleWXGetUserInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if accountStatus(acc) == "expired" {
 		writeError(w, http.StatusConflict, "account login_buffer expired; re-scan required")
+		return
+	}
+	// Same gate as /wx/code: an unknown-status account past its cached expiry
+	// must not hit the upstream and turn a lapsed credential into a rejection.
+	if accountNeedsRescan(acc) {
+		writeError(w, http.StatusConflict, "account credentials expired; re-scan required")
 		return
 	}
 	proxyValue, fallbackDirect, err := a.resolveAccountProxy(r.Context(), acc.ID)
@@ -1006,12 +1205,14 @@ func (a *App) callWXApp(w http.ResponseWriter, r *http.Request, requirePayload b
 	if !ok {
 		return
 	}
-	result, err := a.invokeWXApp(r.Context(), acc, body.AppID, body.Payload, call)
+	result, err := a.invokeWithFleet(r.Context(), acc, body.AppID, body.Payload, call)
 	if err != nil {
 		var expired accountExpiredError
 		switch {
 		case errors.As(err, &expired):
 			writeAccountExpired(w, expired)
+		case writeIfCircuitOpen(w, err):
+		case writeIfAppIDDenied(w, err):
 		default:
 			writeProtocolCallError(w, err)
 		}
@@ -1227,7 +1428,13 @@ func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds proto
 	nick := pickNickname(userInfo, creds.Nickname)
 	avatar := a.resolveAvatar(ctx, openid, userInfo)
 	status := "alive"
-	return a.db.UpsertAccount(ctx, openid, loginBuffer, stringPtrMaybe(nick), stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, creds.ToMapForScan(), &status)
+	acc, err := a.db.UpsertAccount(ctx, openid, loginBuffer, stringPtrMaybe(nick), stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, creds.ToMapForScan(), &status)
+	if err == nil {
+		// A new authorization starts with a clean breaker.
+		a.circuit.forget(acc.ID)
+		a.events.Emit("account.scanned", eventlog.ForAccount(acc))
+	}
+	return acc, err
 }
 
 func (a *App) resyncProfile(ctx context.Context, acc *store.WechatAccount) (*store.WechatAccount, error) {
@@ -1252,7 +1459,42 @@ func (e accountExpiredError) Error() string { return "account expired: " + e.ope
 
 func (e accountExpiredError) Unwrap() error { return e.cause }
 
-func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID string, payload map[string]any, call wxappCall) (map[string]any, error) {
+func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID string, payload map[string]any, call wxappCall) (resultOut map[string]any, errOut error) {
+	started := time.Now()
+	op := wxOperation(ctx)
+	defer func() {
+		fields := eventlog.ForAccount(acc).WithTarget(appID, op, wxAPIName(op, payload))
+		fields.DurationMS = time.Since(started).Milliseconds()
+		fields.Rejections = eventRejections(errOut)
+		fields.ResponseStage = responseFailureStage(errOut)
+		event := "protocol.succeeded"
+		var open *circuitOpenError
+		var denied *appIDDeniedError
+		switch {
+		case errors.As(errOut, &open):
+			if open.Scope == "pacing" {
+				// A burst can refuse hundreds of requests a minute; paceWXApp
+				// reports it as one summary event instead of filling the log.
+				return
+			}
+			// A locally short-circuited request never reached the upstream.
+			event = "protocol.circuit_deferred"
+		case errors.As(errOut, &denied):
+			event = "protocol.appid_denied"
+		case errOut != nil:
+			event = "protocol.failed"
+		}
+		a.events.Emit(event, fields)
+	}()
+	// A website-application AppID never gets a code and costs the account its
+	// authorization, so it is refused before anything else looks at the request.
+	// Explicit administrator/builtin denials apply to both routes. A learned
+	// wx.login failure only applies to mini-program login, not H5 OAuth.
+	if op == eventlog.OpGetCode || op == eventlog.OpH5Code {
+		if denied := a.appIDs.check(appID); denied != nil {
+			return nil, denied
+		}
+	}
 	// Bound queueing, protocol login and any credential recovery together.
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.RequestTimeout+35*time.Second)
 	defer cancel()
@@ -1262,19 +1504,97 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	if accountNeedsRescan(acc) {
 		return nil, accountExpiredError{accountID: acc.ID, openid: acc.OpenID}
 	}
+	if op == eventlog.OpGetCode && !a.appIDs.isAllowed(appID) {
+		finish, denied := a.dynamicAppIDs.begin(appID)
+		if denied != nil {
+			return nil, denied
+		}
+		// Local gating, transport errors and typed business/credential errors
+		// do not extend an AppID hold. Only another empty-code outcome does.
+		defer func() { finish(errors.Is(errOut, protocol.ErrLoginCodeUnavailable)) }()
+	}
+	circuitEnabled, err := a.accountCircuitEnabled(ctx, acc.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read circuit policy: %w", err)
+	}
+	if circuitEnabled {
+		if breakerErr := a.circuit.check(acc.ID, appID, op); breakerErr != nil {
+			return nil, breakerErr
+		}
+	}
+	// Held-off requests above never take a slot. Everything that reaches the
+	// upstream is spaced per account, so a burst of scripts cannot turn into a
+	// burst of logins on one authorization.
+	if paceErr := a.paceWXApp(ctx, acc); paceErr != nil {
+		return nil, paceErr
+	}
 	proxyValue, fallbackDirect, err := a.resolveWXAppProxy(ctx, acc.ID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve account proxy: %w", err)
 	}
 	result, callErr := call(ctx, acc, appID, payload, proxyValue, fallbackDirect)
+	a.recordCircuitOutcome(ctx, acc, appID, op, callErr)
 	if callErr == nil {
+		// This mini-program request succeeded; forget earlier empty outcomes.
+		if op == eventlog.OpGetCode {
+			a.dynamicAppIDs.recordSuccess(appID)
+		}
 		return result, nil
 	}
+	if op == eventlog.OpGetCode {
+		a.learnDeniedAppID(acc, appID, callErr)
+	}
 	current, snapshotErr := a.db.GetAccount(ctx, acc.ID)
-	if errors.Is(callErr, store.ErrAccountAuthorizationChanged) || snapshotErr == nil && !current.SameAuthorization(acc) {
+	if errors.Is(callErr, store.ErrAccountAuthorizationChanged) || errors.Is(callErr, store.ErrSessionChanged) || snapshotErr == nil && !current.SameAuthorization(acc) {
 		return nil, store.ErrAccountAuthorizationChanged
 	}
-	if errors.Is(callErr, protocol.ErrLoginCodeUnavailable) || protocol.IsApplicationRequestRejection(callErr) {
+	if acc.SessionOnly() {
+		if errors.Is(callErr, protocol.ErrCachedSessionUnavailable) {
+			applied, err := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, "expired")
+			if err != nil {
+				return nil, err
+			}
+			if !applied {
+				return nil, store.ErrAccountAuthorizationChanged
+			}
+			a.notifyOffline(acc, "expired", callErr)
+			return nil, accountExpiredError{accountID: acc.ID, openid: acc.OpenID, cause: callErr}
+		}
+		// A request using the retained PSK cannot trigger OAuth or ManualAuth.
+		return nil, callErr
+	}
+	if protocol.ProviderOf(acc) == "ldplayer" {
+		var ticket *protocol.ManualAuthRejectedError
+		if errors.As(callErr, &ticket) && ticket.Code == -10 {
+			// There is no verified ticket reissue endpoint for LDPlayer. Do not
+			// replay a definitively rejected scan ticket on every script call.
+			status := "expired"
+			if a.pool.HasReusableSession(ctx, acc.ID, proxyValue) {
+				status = store.StatusSessionOnly
+			}
+			applied, err := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, status)
+			if err != nil {
+				return nil, errors.Join(callErr, err)
+			}
+			if !applied {
+				return nil, store.ErrAccountAuthorizationChanged
+			}
+			a.notifyOffline(acc, status, callErr)
+			return nil, accountExpiredError{accountID: acc.ID, openid: acc.OpenID, cause: callErr}
+		}
+	}
+	if op == eventlog.OpH5Code {
+		// An H5 authorization confirmation can issue a one-time code, so a
+		// failed request is never replayed after a forced refresh and never
+		// touches the account's credentials: whatever happened upstream is
+		// reported to the script and the keepalive loop stays in charge of the
+		// account's health.
+		return nil, callErr
+	}
+	var codeRecovery *protocol.CodeSessionRecoveryError
+	var credentialRecovery *protocol.CodeCredentialRecoveryError
+	ticketAccessRejected := errors.As(callErr, &codeRecovery) && errors.As(callErr, &credentialRecovery)
+	if errors.Is(callErr, protocol.ErrLoginCodeUnavailable) || errors.Is(callErr, protocol.ErrLoginCodeMalformed) || protocol.IsBusinessResponseRejection(callErr) || protocol.IsApplicationRequestRejection(callErr) || codeRecovery != nil && !ticketAccessRejected {
 		// An empty code or a bare authenticated application -14 does not
 		// establish account expiry. Other apps may use this same session.
 		return nil, callErr
@@ -1287,11 +1607,14 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		// Preserve the session and original diagnostic; do not repeat a slow call.
 		return nil, callErr
 	}
-	if bufferRejected {
+	if bufferRejected && !ticketAccessRejected {
 		// ManualAuth rejected the saved buffer before sending the operation.
 		// The access token may still be usable: fetch a fresh buffer without
 		// rotating tokens or changing scan/expiry timestamps. Pool persists the
 		// replacement protocol session, so no account credential write is needed.
+		if !a.pool.AllowLogin(acc.ID, protocol.ProviderOf(acc)) {
+			return nil, errors.Join(callErr, errLoginBudget)
+		}
 		buffer, bufferErr := a.fetchAccountLoginBuffer(ctx, acc)
 		if bufferErr == nil {
 			fresh := *acc
@@ -1314,10 +1637,18 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 			return nil, callErr
 		}
 	}
-	_ = a.db.InvalidateSessionForAccount(ctx, acc, proxyValue)
+	// A forced refresh is another OAuth-layer call. Past the account's login
+	// budget the request fails with the error it has, and the cached session is
+	// left alone rather than invalidated for a repair that will not happen.
+	if !a.pool.AllowLogin(acc.ID, protocol.ProviderOf(acc)) {
+		return nil, errors.Join(callErr, errLoginBudget)
+	}
+	if !ticketAccessRejected {
+		_ = a.db.InvalidateSessionForAccount(ctx, acc, proxyValue)
+	}
 	// Credential recovery always uses the account's refresh route, even when
 	// this protocol call explicitly selected direct egress.
-	status, _, refreshErr := a.refreshAccount(ctx, acc, true)
+	status, _, refreshErr := a.refreshAccount(withRefreshSource(ctx, eventlog.SourceOnDemand), acc, true)
 	status = a.finishLivenessRefresh(ctx, acc, status)
 	if status != "alive" {
 		if status == "expired" {
@@ -1333,6 +1664,31 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		acc = fresh
 	}
 	return call(ctx, acc, appID, payload, proxyValue, fallbackDirect)
+}
+
+// recordCircuitOutcome classifies one protocol result for the breaker. Only an
+// application -14 or an empty code count toward holding a target or session
+// off; network, ManualAuth and OAuth failures are handled elsewhere and never
+// trip it. A success clears the account's breaker state.
+func (a *App) recordCircuitOutcome(ctx context.Context, acc *store.WechatAccount, appID, op string, callErr error) {
+	if enabled, err := a.accountCircuitEnabled(ctx, acc.ID); err != nil || !enabled {
+		return
+	}
+	outcome := circuitOther
+	switch {
+	case callErr == nil:
+		outcome = circuitOK
+	case protocol.IsApplicationRequestRejection(callErr):
+		outcome = circuitAppReject
+	case errors.Is(callErr, protocol.ErrLoginCodeUnavailable):
+		outcome = circuitEmptyCode
+	}
+	if scope := a.circuit.record(acc.ID, appID, op, outcome); scope != "" {
+		fields := eventlog.ForAccount(acc).WithTarget(appID, op, "")
+		fields.Rejections = []eventlog.Rejection{{Stage: "circuit_" + scope}}
+		a.events.Emit("protocol.circuit_open", fields)
+		log.Printf("protocol: account id=%d %s circuit opened to stop repeating a rejected request", acc.ID, scope)
+	}
 }
 
 func (a *App) fetchAccountLoginBuffer(ctx context.Context, acc *store.WechatAccount) (string, error) {
@@ -1372,7 +1728,40 @@ func accountNeedsRescan(acc *store.WechatAccount) bool {
 }
 
 func (a *App) invokeGetCode(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any, proxyValue string, fallbackDirect bool) (map[string]any, error) {
-	return a.pool.GetCode(ctx, acc.LoginBuffer, appID, acc.ID, proxyValue, fallbackDirect, acc)
+	result, err := a.pool.GetCode(ctx, acc.LoginBuffer, appID, acc.ID, proxyValue, fallbackDirect, acc)
+	if err == nil || !protocol.IsApplicationRequestRejection(err) {
+		return result, err
+	}
+	return a.pool.RecoverCodeSession(ctx, acc, appID, proxyValue, fallbackDirect, err, func(ctx context.Context) (string, error) {
+		return a.fetchAccountLoginBuffer(ctx, acc)
+	})
+}
+
+func (a *App) invokeH5Code(ctx context.Context, acc *store.WechatAccount, appID string, payload map[string]any, proxyValue string, fallbackDirect bool) (map[string]any, error) {
+	request := h5CodeParams(payload)
+	request.AppID = appID
+	if request.RedirectURI == "" {
+		return nil, fmt.Errorf("h5 code requires redirect_uri (and optional scope, state) inside payload")
+	}
+	return a.pool.GetH5Code(ctx, acc.LoginBuffer, request, acc.ID, proxyValue, fallbackDirect, acc)
+}
+
+// h5CodeParams reads the official-account OAuth parameters scripts send in the
+// payload. Empty scope defaults to snsapi_base and an empty state is generated
+// inside the protocol layer.
+func h5CodeParams(payload map[string]any) oauth.Request {
+	field := func(keys ...string) string {
+		for _, key := range keys {
+			if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value)
+			}
+		}
+		return ""
+	}
+	return oauth.Request{
+		RedirectURI: field("redirect_uri", "redirect"), Scope: field("scope"),
+		State: field("state"), ComponentAppID: field("component_appid"),
+	}
 }
 
 func (a *App) invokeGetPhoneNumber(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any, proxyValue string, fallbackDirect bool) (map[string]any, error) {
@@ -1386,7 +1775,7 @@ func (a *App) invokeOperateWXData(ctx context.Context, acc *store.WechatAccount,
 func refreshOut(acc *store.WechatAccount, status string, refreshErr error) map[string]any {
 	out := map[string]any{
 		"id": acc.ID, "openid": acc.OpenID, "uin": acc.UIN, "nickname": acc.Nickname,
-		"status": status, "rescan_required": status == "expired",
+		"status": status, "rescan_required": status == "expired" || status == store.StatusSessionOnly,
 	}
 	if refreshErr != nil {
 		out["refresh_error"] = refreshErr.Error()
@@ -1549,6 +1938,7 @@ func requestLogger(next http.Handler) http.Handler {
 }
 
 func serveFileOrText(w http.ResponseWriter, r *http.Request, path, fallback string) {
+	w.Header().Set("Cache-Control", "no-store")
 	if _, err := os.Stat(path); err == nil {
 		http.ServeFile(w, r, path)
 		return

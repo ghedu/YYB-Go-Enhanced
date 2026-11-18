@@ -16,9 +16,13 @@ import (
 	"time"
 
 	"yyb_go/internal/pcmgr"
+	"yyb_go/internal/qbbrowser"
 )
 
 var ErrMissingRefreshToken = errors.New("missing refresh token")
+
+// ErrCredentialRenewalUnsupported must not be recorded as a successful renewal.
+var ErrCredentialRenewalUnsupported = errors.New("channel has no verified credential renewal; existing protocol session may still be usable")
 
 type RefreshRejectedError struct {
 	Code      int
@@ -50,20 +54,32 @@ const (
 	userInfoURL     = yybHost + "/pc_yyb/pcyyb_get_user_info"
 	loginBusinessID = "pc_yyb_auth"
 	loginAccessKey  = "wgrdg373hy26ww2"
+
+	// GameAssist credentials are issued under the syzslogin business and are
+	// refreshed and checked on their own v3 endpoints. The official client calls
+	// exactly these (clogin_backend_syzs.cc, FetchCheckLogin and RefrashToken);
+	// the pc_yyb endpoints above refresh against the wrong WeChat application and
+	// answer "invalid refresh_token" once the access token has lapsed. The gateway
+	// answers a business it does not know with an empty HTTP 400.
+	syzsRefreshURL    = yybHost + "/v3/syzs_refresh_token"
+	syzsCheckLoginURL = yybHost + "/v3/syzs_check_login"
+	syzsBusinessID    = "syzslogin"
 )
 
 type LoginBufferCredentials struct {
-	Provider               string            `json:"provider,omitempty"`
-	PCMgr                  pcmgr.Credentials `json:"pcmgr,omitempty"`
-	OpenID                 string            `json:"openid"`
-	AccessToken            string            `json:"accesstoken"`
-	RefreshToken           string            `json:"refreshtoken"`
-	RefreshTokenObservedAt int64             `json:"refresh_token_observed_at"`
-	RefreshBusinessID      string            `json:"refresh_business_id"`
-	LoginType              string            `json:"logintype"`
-	Nickname               string            `json:"nickname"`
-	ExpiresAt              int64             `json:"expires_at"`
-	ExpiresIn              int64             `json:"expires_in"`
+	Provider               string                `json:"provider,omitempty"`
+	PCMgr                  pcmgr.Credentials     `json:"pcmgr,omitempty"`
+	QBBrowser              qbbrowser.Credentials `json:"qbbrowser,omitempty"`
+	OpenID                 string                `json:"openid"`
+	AccessToken            string                `json:"accesstoken"`
+	RefreshToken           string                `json:"refreshtoken"`
+	RefreshTokenObservedAt int64                 `json:"refresh_token_observed_at"`
+	RefreshBusinessID      string                `json:"refresh_business_id"`
+	LoginType              string                `json:"logintype"`
+	Nickname               string                `json:"nickname"`
+	ExpiresAt              int64                 `json:"expires_at"`
+	ExpiresIn              int64                 `json:"expires_in"`
+	ExpirySource           string                `json:"expiry_source,omitempty"`
 }
 
 func CredentialsFromMap(m map[string]any) LoginBufferCredentials {
@@ -74,13 +90,38 @@ func CredentialsFromMap(m map[string]any) LoginBufferCredentials {
 			expiresAt = refreshedAt + expiresIn
 		}
 	}
+	expirySource := stringFromMap(m, "expiry_source")
+	if stringFromMap(m, "provider") == "gameassist" && expirySource == "" && expiresIn == 30*86400 && expiresAt > 0 {
+		// Older releases confused the scan window with the access refresh
+		// schedule. Correct that default in memory without renewing the token
+		// or moving its original issuance time forward.
+		expiresAt = expiresAt - expiresIn + 7200
+		expiresIn = 7200
+		expirySource = "legacy_schedule"
+	}
+	if provider := stringFromMap(m, "provider"); provider == "ldplayer" {
+		expiresIn, expiresAt = 0, 0
+	}
 	var pc pcmgr.Credentials
 	if value, ok := m["pcmgr"]; ok {
 		raw, _ := json.Marshal(value)
 		_ = json.Unmarshal(raw, &pc)
 	}
+	var qb qbbrowser.Credentials
+	if value, ok := m["qbbrowser"]; ok {
+		raw, _ := json.Marshal(value)
+		_ = json.Unmarshal(raw, &qb)
+	}
+	if stringFromMap(m, "provider") == "qbbrowser" {
+		// Only a native WXAuth response supplies a usable refresh chain and
+		// an upstream schedule. Browser-only ctk imports still have no expiry.
+		expiresIn, expiresAt = int64FromMap(m, "expires_in"), int64FromMap(m, "expires_at")
+		if !qb.CanRefresh() {
+			expiresIn, expiresAt = 0, 0
+		}
+	}
 	return LoginBufferCredentials{
-		Provider: stringFromMap(m, "provider"), PCMgr: pc,
+		Provider: stringFromMap(m, "provider"), PCMgr: pc, QBBrowser: qb,
 		OpenID:                 stringFromMap(m, "openid"),
 		AccessToken:            stringFromMap(m, "accesstoken"),
 		RefreshToken:           stringFromMap(m, "refreshtoken"),
@@ -90,10 +131,17 @@ func CredentialsFromMap(m map[string]any) LoginBufferCredentials {
 		Nickname:               stringFromMap(m, "nickname"),
 		ExpiresAt:              expiresAt,
 		ExpiresIn:              expiresIn,
+		ExpirySource:           expirySource,
 	}
 }
 
 func (c LoginBufferCredentials) ToMap() map[string]any {
+	expiresIn := defaultInt64(c.ExpiresIn, 7200)
+	if c.Provider == "ldplayer" || c.Provider == "qbbrowser" && !c.QBBrowser.CanRefresh() {
+		c.ExpiresAt, expiresIn = 0, 0
+	} else if c.Provider == "qbbrowser" {
+		expiresIn = c.ExpiresIn
+	}
 	result := map[string]any{
 		"openid":                    c.OpenID,
 		"accesstoken":               c.AccessToken,
@@ -103,14 +151,20 @@ func (c LoginBufferCredentials) ToMap() map[string]any {
 		"logintype":                 defaultString(c.LoginType, "WX"),
 		"nickname":                  c.Nickname,
 		"expires_at":                c.ExpiresAt,
-		"expires_in":                defaultInt64(c.ExpiresIn, 7200),
+		"expires_in":                expiresIn,
 		"refresh_refreshed_at":      time.Now().Unix(),
 	}
 	if c.Provider != "" {
 		result["provider"] = c.Provider
 	}
+	if c.ExpirySource != "" {
+		result["expiry_source"] = c.ExpirySource
+	}
 	if c.Provider == "pcmgr" {
 		result["pcmgr"] = c.PCMgr
+	}
+	if c.Provider == "qbbrowser" {
+		result["qbbrowser"] = c.QBBrowser
 	}
 	return result
 }
@@ -130,6 +184,12 @@ func (c LoginBufferCredentials) ToMapForScan() map[string]any {
 func (c LoginBufferCredentials) Expired(skew time.Duration) bool {
 	if c.Provider == "pcmgr" {
 		return c.PCMgr.Validate() != nil
+	}
+	if c.Provider == "qbbrowser" {
+		return c.QBBrowser.Validate() != nil || c.QBBrowser.CanRefresh() && c.ExpiresAt > 0 && time.Now().Add(skew).Unix() >= c.ExpiresAt
+	}
+	if c.Provider == "ldplayer" {
+		return false // 雷电渠道由上游撤销决定，无本地过期语义
 	}
 	return time.Now().Add(skew).Unix() >= c.ExpiresAt
 }
@@ -159,12 +219,26 @@ func NewLoginBufferClientWithHTTPClient(httpClient *http.Client, timeout time.Du
 	}
 }
 
+// HTTPClient exposes the underlying client for sibling gateways (e.g. the
+// QQ Browser buffer exchange) that share the proxy and timeout policy.
+func (c *LoginBufferClient) HTTPClient() *http.Client { return c.httpClient }
+
 func (c *LoginBufferClient) FetchLoginBuffer(ctx context.Context, creds LoginBufferCredentials) (string, error) {
 	if creds.Provider == "pcmgr" {
 		return pcmgr.FetchBuffer(ctx, c.httpClient, creds.PCMgr)
 	}
-	if creds.Provider != "" && creds.Provider != "appstore" {
-		return "", fmt.Errorf("unsupported credential provider")
+	if creds.Provider == "qbbrowser" {
+		return qbbrowser.FetchBuffer(ctx, c.httpClient, creds.QBBrowser)
+	}
+	if creds.Provider == "ldplayer" {
+		// 雷电渠道 buffer 已在 acc.LoginBuffer；FetchLoginBuffer 对它没有意义
+		//（没有中间凭据层可刷新），调用方应使用会话恢复或重扫。
+		return "", errors.New("LDPlayer buffer is single-shot; re-scan required")
+	}
+	// gameassist shares the YYB request path: GameAssist is an Androws rebuild
+	// with the same WMPF host identity, only the credential issuance differs.
+	if creds.Provider != "" && creds.Provider != "appstore" && creds.Provider != "gameassist" && creds.Provider != "qbbrowser" {
+		return "", fmt.Errorf("unsupported credential provider %q", creds.Provider)
 	}
 	body, err := json.Marshal(loginBufferRequest{
 		ExtInfo: loginExtInfo{
@@ -216,8 +290,36 @@ func (c *LoginBufferClient) RefreshCredentials(ctx context.Context, creds LoginB
 		creds.ExpiresIn = creds.ExpiresAt - pc.RenewedAt
 		return creds, nil
 	}
-	if creds.Provider != "" && creds.Provider != "appstore" {
-		return LoginBufferCredentials{}, fmt.Errorf("unsupported credential provider")
+	if creds.Provider == "qbbrowser" && creds.QBBrowser.CanRefresh() {
+		result, err := qbbrowser.Refresh(ctx, c.httpClient, creds.QBBrowser)
+		if err != nil {
+			var rejected *qbbrowser.AuthError
+			if errors.As(err, &rejected) {
+				message := "QQBrowser WeChat refresh rejected"
+				if rejected.Reauthorize {
+					message = "invalid refresh_token; re-scan required"
+				}
+				return LoginBufferCredentials{}, &RefreshRejectedError{Code: int(rejected.Code), Message: message, Operation: "qbbrowser_wx_refresh"}
+			}
+			return LoginBufferCredentials{}, err
+		}
+		creds.QBBrowser = result.Credentials
+		creds.AccessToken, creds.RefreshToken = result.Credentials.QBAccessToken, result.Credentials.WXRefreshToken
+		creds.ExpiresIn, creds.ExpiresAt = result.ExpiresIn, 0
+		if result.ExpiresIn > 0 {
+			creds.ExpiresAt = time.Now().Unix() + result.ExpiresIn
+		}
+		creds.ExpirySource = "upstream"
+		return creds, nil
+	}
+	if creds.Provider == "qbbrowser" || creds.Provider == "ldplayer" {
+		return LoginBufferCredentials{}, ErrCredentialRenewalUnsupported
+	}
+	if creds.Provider != "" && creds.Provider != "appstore" && creds.Provider != "gameassist" && creds.Provider != "qbbrowser" {
+		return LoginBufferCredentials{}, fmt.Errorf("unsupported credential provider %q", creds.Provider)
+	}
+	if creds.Provider == "gameassist" {
+		return c.refreshGameAssist(ctx, creds)
 	}
 	// QR credentials come from /pc_yyb/pcyyb_oauth, including legacy records
 	// without a source marker. wxapp's separate authorization uses _auth.
@@ -242,7 +344,26 @@ func (c *LoginBufferClient) RefreshCredentials(ctx context.Context, creds LoginB
 }
 
 func (c *LoginBufferClient) CheckLogin(ctx context.Context, creds LoginBufferCredentials) (LoginBufferCredentials, error) {
+	if creds.Provider == "gameassist" {
+		return c.requestCredentials(ctx, creds, syzsCheckLoginURL, syzsBusinessID, "")
+	}
 	return c.requestCredentials(ctx, creds, checkLoginURL, "pc_yyb", "")
+}
+
+// refreshGameAssist renews GameAssist credentials on the syzs endpoints. A -109
+// is a wrapper around the WeChat answer, exactly as on the pc_yyb route, so the
+// syzs check-login is asked for the underlying rejection before giving up.
+func (c *LoginBufferClient) refreshGameAssist(ctx context.Context, creds LoginBufferCredentials) (LoginBufferCredentials, error) {
+	refreshed, err := c.requestCredentials(ctx, creds, syzsRefreshURL, syzsBusinessID, "")
+	var rejected *RefreshRejectedError
+	if errors.As(err, &rejected) && rejected.Code == -109 && ctx.Err() == nil {
+		checked, checkErr := c.CheckLogin(ctx, creds)
+		if checkErr == nil {
+			return checked, nil
+		}
+		return LoginBufferCredentials{}, fmt.Errorf("%w; check login: %w", err, checkErr)
+	}
+	return refreshed, err
 }
 
 func (c *LoginBufferClient) requestCredentials(ctx context.Context, creds LoginBufferCredentials, endpoint, business, key string) (LoginBufferCredentials, error) {
@@ -275,28 +396,43 @@ func (c *LoginBufferClient) requestCredentials(ctx context.Context, creds LoginB
 	}
 	if code != 0 {
 		operation := "refresh_token"
-		if endpoint == checkLoginURL {
+		if endpoint == checkLoginURL || endpoint == syzsCheckLoginURL {
 			operation = "check_login"
 		}
 		return LoginBufferCredentials{}, &RefreshRejectedError{Code: code, Message: redactCredentials(fmt.Sprint(data.Message), creds), Operation: operation}
 	}
 	info := data.UserInfo
-	if openID := stringFromMap(info, "open_id"); openID != "" && openID != creds.OpenID {
+	if info == nil {
+		// The syzs endpoints answer in camelCase.
+		info = data.UserInfoCamel
+	}
+	if openID := firstString(info, "open_id", "openId"); openID != "" && openID != creds.OpenID {
 		return LoginBufferCredentials{}, fmt.Errorf("credential response account mismatch")
 	}
-	if loginType := stringFromMap(info, "login_type"); loginType != "" && loginType != defaultString(creds.LoginType, "WX") {
+	if loginType := firstString(info, "login_type", "loginType"); loginType != "" && loginType != defaultString(creds.LoginType, "WX") {
 		return LoginBufferCredentials{}, fmt.Errorf("credential response login type mismatch")
 	}
-	expiresIn := defaultInt64(int64FromMap(info, "expires_in"), 7200)
+	expiresIn := firstInt64(info, "expires_in", "expiresIn")
 	refreshed := creds
+	refreshed.ExpirySource = "upstream"
+	if expiresIn <= 0 {
+		expiresIn = 7200
+		refreshed.ExpirySource = "fallback"
+	}
 	refreshed.RefreshBusinessID = business
 	refreshed.LoginType = defaultString(creds.LoginType, "WX")
-	refreshed.AccessToken = stringFromMap(info, "access_token")
-	if rt := stringFromMap(info, "refresh_token"); rt != "" && rt != refreshed.RefreshToken {
+	refreshed.AccessToken = firstString(info, "access_token", "accessToken")
+	if rt := firstString(info, "refresh_token", "refreshToken"); rt != "" && rt != refreshed.RefreshToken {
 		refreshed.RefreshToken = rt
 	}
 	refreshed.ExpiresIn = expiresIn
 	refreshed.ExpiresAt = time.Now().Unix() + expiresIn
+	if refreshed.AccessToken == "" && business == syzsBusinessID && syzsUserInfoPresent(info) {
+		// The official client only moves the expiry on a syzs refresh and keeps
+		// its tokens, so an answer that carries user info without a new access
+		// token renews the one we hold.
+		refreshed.AccessToken = creds.AccessToken
+	}
 	if refreshed.AccessToken == "" {
 		return LoginBufferCredentials{}, fmt.Errorf("refresh response missing access_token")
 	}
@@ -319,6 +455,12 @@ func (c *LoginBufferClient) FetchUserInfo(ctx context.Context, creds LoginBuffer
 	if creds.Provider == "pcmgr" {
 		return map[string]any{"nickname": creds.PCMgr.Nickname, "headimgurl": creds.PCMgr.Avatar, "unionid": creds.PCMgr.UnionID}, nil
 	}
+	if creds.Provider == "qbbrowser" {
+		return map[string]any{"nickname": creds.QBBrowser.Nickname, "openid": creds.OpenID, "unionid": creds.QBBrowser.UnionID}, nil
+	}
+	if creds.Provider == "ldplayer" {
+		return map[string]any{"openid": creds.OpenID}, nil
+	}
 	ts, nonce := timestampMS(), nonce4()
 	var data map[string]any
 	err := c.requestJSON(ctx, http.MethodGet, userInfoURL, nil, map[string]string{
@@ -333,9 +475,37 @@ func (c *LoginBufferClient) FetchUserInfo(ctx context.Context, creds LoginBuffer
 		"Ual-Access-Timestamp":    ts,
 	}, &data)
 	if err != nil {
+		if creds.Provider == "gameassist" {
+			// GameAssist credentials are issued by the syzs business; when the
+			// pc_yyb user-info endpoint will not take them, degrade to the
+			// locally captured profile instead of failing the caller.
+			return gameAssistLocalProfile(creds), nil
+		}
 		return nil, err
 	}
+	// The user-info endpoint surfaces business rejections as a code-carrying
+	// map rather than an error. Only gameassist needs to degrade on it: its
+	// tokens come from a different business than pc_yyb.
+	if creds.Provider == "gameassist" && businessRejection(data) {
+		return gameAssistLocalProfile(creds), nil
+	}
 	return data, nil
+}
+
+func gameAssistLocalProfile(creds LoginBufferCredentials) map[string]any {
+	return map[string]any{"nickname": creds.Nickname, "openid": creds.OpenID, "logintype": defaultString(creds.LoginType, "WX")}
+}
+
+func businessRejection(data map[string]any) bool {
+	switch v := data["code"].(type) {
+	case float64:
+		return v != 0
+	case int:
+		return v != 0
+	case string:
+		return v != "" && v != "0"
+	}
+	return false
 }
 
 func (c *LoginBufferClient) requestJSON(ctx context.Context, method, url string, body []byte, headers map[string]string, out any) error {
@@ -416,6 +586,8 @@ type loginCredentialResponse struct {
 	Message  any             `json:"msg"`
 	UserInfo map[string]any  `json:"user_info"`
 	ExtInfo  map[string]any  `json:"ext_info"`
+	// The syzs endpoints name the user info object in camelCase.
+	UserInfoCamel map[string]any `json:"userInfo"`
 }
 
 func timestampMS() string {
@@ -461,6 +633,40 @@ func stringFromMap(m map[string]any, key string) string {
 		return s
 	}
 	return ""
+}
+
+// syzsUserInfoPresent reports whether a syzs answer carries any user info this
+// code understands. An empty object, or one with unknown keys only, is not
+// evidence that the gateway renewed anything.
+func syzsUserInfoPresent(info map[string]any) bool {
+	return firstString(info, "open_id", "openId") != "" || firstString(info, "refresh_token", "refreshToken") != "" || firstInt64(info, "expires_in", "expiresIn") != 0
+}
+
+// firstString returns the first non-empty string among the given keys, so one
+// reader serves the snake_case pc_yyb answers and the camelCase syzs answers.
+func firstString(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if s := stringFromMap(m, key); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// firstInt64 reads the first non-zero number among the given keys. The syzs
+// gateway sends expiresIn as a string ("7200"), so numeric strings count too.
+func firstInt64(m map[string]any, keys ...string) int64 {
+	for _, key := range keys {
+		if n := int64FromMap(m, key); n != 0 {
+			return n
+		}
+		if s, ok := m[key].(string); ok {
+			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && n != 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 func int64FromMap(m map[string]any, key string) int64 {

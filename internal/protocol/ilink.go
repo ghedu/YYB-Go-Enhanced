@@ -59,9 +59,10 @@ type loginMeta struct {
 }
 
 type manualAuthTemp struct {
-	Ephemeral *ecdh.PrivateKey
-	OKM       []byte
-	CompBody  []byte
+	Ephemeral     *ecdh.PrivateKey
+	OKM           []byte
+	CompBody      []byte
+	RequestCipher []byte
 }
 
 type AppSession struct {
@@ -111,8 +112,7 @@ func randomAppDeviceID() ([]byte, error) {
 func randomSessDevice() []byte {
 	mac := make([]byte, 6)
 	_, _ = rand.Read(mac)
-	mac[0] = (mac[0] | 0x02) & 0xfe
-	return []byte(fmt.Sprintf("%02X-%02X-%02X-%02X-%02X-%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]))
+	return formatSessDevice(mac)
 }
 
 func buildManualAuthRequest(loginBufferB64 string, appDeviceID []byte) ([]byte, error) {
@@ -185,6 +185,13 @@ func buildLoginBody(loginBufferB64 string, deviceID, appDeviceID []byte, temp *m
 }
 
 func hybridECDHEncrypt(plaintext, serverPub []byte, temp *manualAuthTemp) ([]byte, error) {
+	return hybridECDHEncryptWithKey(plaintext, serverPub, nil, temp)
+}
+
+func hybridECDHEncryptWithKey(plaintext, serverPub, encKey []byte, temp *manualAuthTemp) ([]byte, error) {
+	if len(encKey) != 0 && len(encKey) != 24 {
+		return nil, fmt.Errorf("invalid hybrid session key length")
+	}
 	eph, ephPub, err := generateECDH()
 	if err != nil {
 		return nil, err
@@ -207,9 +214,16 @@ func hybridECDHEncrypt(plaintext, serverPub []byte, temp *manualAuthTemp) ([]byt
 	if err != nil {
 		return nil, err
 	}
+	var encSession []byte
+	if len(encKey) > 0 {
+		encSession, err = aesGCMEncryptLayout(encKey, hash1[:], cek)
+		if err != nil {
+			return nil, err
+		}
+	}
 	prk := hkdfExtract(ilinkHKDFSalt, cek)
 	okm := hkdfExpand(prk, hash1[:], 56)
-	hash2 := sha256.Sum256(bytes.Join([][]byte{[]byte("1"), []byte("415"), ephPub, encCEK}, nil))
+	hash2 := sha256.Sum256(bytes.Join([][]byte{[]byte("1"), []byte("415"), ephPub, encCEK, encSession}, nil))
 	comp := lz4AllLiteral(plaintext)
 	encBody, err := aesGCMEncryptLayout(okm[:24], hash2[:], comp)
 	if err != nil {
@@ -220,12 +234,13 @@ func hybridECDHEncrypt(plaintext, serverPub []byte, temp *manualAuthTemp) ([]byt
 		temp.Ephemeral = eph
 		temp.OKM = okm
 		temp.CompBody = comp
+		temp.RequestCipher = encBody
 	}
 	out := make([]byte, 0, len(ecdhKey)+len(encCEK)+len(encBody)+16)
 	out = append(out, pbVar(1, 1)...)
 	out = append(out, pbLen(2, ecdhKey)...)
 	out = append(out, pbLen(3, encCEK)...)
-	out = append(out, pbLen(4, nil)...)
+	out = append(out, pbLen(4, encSession)...)
 	out = append(out, pbLen(5, encBody)...)
 	return out, nil
 }
@@ -514,8 +529,10 @@ func parseRawResponse(codeOrJSON, resp []byte) map[string]any {
 	return protobufToMap(resp)
 }
 
-func buildPhoneRequest(uin int64, appID string, hostAppID []byte) []byte {
-	sessDevice := randomSessDevice()
+func buildPhoneRequest(uin int64, appID string, hostAppID, sessDevice []byte) []byte {
+	if len(sessDevice) == 0 {
+		sessDevice = randomSessDevice()
+	}
 	aid := []byte(appID)
 	body := make([]byte, 0, 140)
 	body = append(body, pbLen(1, sessionInfo(uint32(uin), unifiedPCWindows, sessDevice))...)
@@ -533,9 +550,11 @@ func buildPhoneRequest(uin int64, appID string, hostAppID []byte) []byte {
 	return buildJSAPIPlaintext(uin, appID, phoneURL, phoneCmdID, body, hostAppID, sessDevice)
 }
 
-func buildOperateRequest(uin int64, appID string, payload map[string]any, hostAppID []byte) ([]byte, error) {
+func buildOperateRequest(uin int64, appID string, payload map[string]any, hostAppID, sessDevice []byte) ([]byte, error) {
 	payload = extractOperatePayload(payload)
-	sessDevice := randomSessDevice()
+	if len(sessDevice) == 0 {
+		sessDevice = randomSessDevice()
+	}
 	aid := []byte(appID)
 	f3, err := json.Marshal(payload)
 	if err != nil {
