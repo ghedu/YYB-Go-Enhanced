@@ -170,15 +170,22 @@ YYB_ACCOUNT_LINK_KEY=请生成随机长字符串
 
 该密钥用于加密保存授权短链接的历史 URL。生产环境应显式设置，并在升级、迁移和恢复时保持不变。更换密钥后，旧记录可能无法解密。
 
-## 面板账号引用方式
+## 面板变量名、对外服务地址与账号引用方式
 
-默认使用数字账号 ID 写入面板 `YYB_SERVER`。如果账号可能删除或重排，可改用稳定的 OpenID：
+默认以变量名 `YYB_SERVER` 和数字账号 ID 同步到自动化面板。如需要将变量名修改为自定义的环境变量，或使脚本访问反代域名/指定公网端口而非容器内网地址，可通过环境变量预设默认值，或在控制台 **「面板连接设置」** 中在线修改并即时热生效（写入 SQLite `app_settings`，清空保存可恢复环境变量默认值）：
+
+```dotenv
+YYB_QINGLONG_SERVER=1.2.3.4:8001       # 对外服务地址，兼容别名 YYB_QINGLONG_SERVER_FORMAT，默认 yyb-go:8000
+YYB_QINGLONG_SERVER_ENV=YYB_SERVER_PROD # 自定义面板环境变量名，默认 YYB_SERVER
+```
+
+如果账号可能删除或重排，也可将引用标识改为稳定的 OpenID：
 
 ```dotenv
 YYB_QINGLONG_REF_MODE=openid
 ```
 
-可选值为 `id` 或 `openid`。旧变量 `YYB_ACCOUNT_REF_MODE` 继续兼容。切换后应在控制台重新同步 `YYB_SERVER`，已有脚本环境变量不会凭空改写。
+可选值为 `id` 或 `openid`。旧变量 `YYB_ACCOUNT_REF_MODE` 继续兼容。切换变量名或对外地址后，已通过「账号运行管理」托管的定时任务会自动刷新；全量/单账号同步与删除清理也会统一操作当前配置的变量名。切换引用方式（`id` / `openid`）后应在控制台重新同步一次全量变量。
 
 ## 本机微信快速授权
 
@@ -218,11 +225,19 @@ YYB_NOTIFY_TOPIC=
 YYB_NOTIFY_ACCOUNT_PUSH=true
 ```
 
-- `YYB_NOTIFY_CHANNEL`：`serverchan`（Server酱，支持 Server酱³ 的 `sctp` 开头 SendKey）、`pushplus` 或 `qywx`（企业微信群机器人 key）；留空关闭管理员渠道。设置了渠道却没有 token、或渠道名无效时启动报错。
+- `YYB_NOTIFY_CHANNEL`：`serverchan`（Server酱，支持 Server酱³ 的 `sctp` 开头 SendKey）、`pushplus`、`qywx`（企业微信群机器人 key）或 `webhook`（通用 `http://` / `https://` Webhook 地址）；留空关闭管理员渠道。设置了渠道却没有 token（或 `webhook` URL 格式无效）、或渠道名无效时启动报错。
 - `YYB_NOTIFY_TOPIC`：仅 PushPlus 群组编码使用。
-- `YYB_NOTIFY_ACCOUNT_PUSH`：默认 `true`，账号已在面板配置脚本推送渠道时，也推送到该账号自己的渠道，多用户部署可以通知到账号主人；设为 `false` 只推送到管理员渠道。令牌仍保存在面板环境变量中，仅在发送时读取。
+- `YYB_NOTIFY_ACCOUNT_PUSH`：默认 `true`，账号已在面板配置脚本推送渠道时，也推送到该账号自己的渠道，多用户部署可以通知到账号主人；设为 `false` 只推送到管理员渠道。令牌仍保存在面板环境变量中，仅在发送时读取。`/runs` 账号独立推送同样支持 `webhook`：地址保存在账号专属 `YYB_RUN_ACCOUNT_<id>_WEBHOOK_URL` 环境变量中，并向托管任务导出 `WEBHOOK_URL`、`WEBHOOK_METHOD='POST'`、`WEBHOOK_CONTENT_TYPE='application/json'`、`WEBHOOK_BODY='{"title":"$title","content":"$content"}'`；通过 `webhook` 发送掉线通知时以 JSON POST 提交 `{"title", "content", "text"}` 并接受 `2xx` 响应（若响应 JSON 包含非 `0` 的 `errcode`/`errno` 或非 `0`/`200` 的 `code` 仍视为拒收）。
 
 推送内容只含账号编号、备注 / 昵称、渠道、状态、时间和数字诊断码，不含 OpenID、凭据或 token。发送是异步的，不阻塞续期和协议请求；结果记录在“运行日志”的 `account.notified` / `account.notify_failed`。
+
+## 强制 IPv4 拨号（v0.3.15 起）
+
+```dotenv
+YYB_FORCE_IPV4=false
+```
+
+默认关闭（沿用系统 `tcp` 双栈协商）。在仅配置私有 IPv6 或 NAT64 网络不稳定的容器/云手机环境中，可将 `YYB_FORCE_IPV4` 设为 `true`（或 `1`、`yes`、`on`），使直连协议拨号（TCP / 代理握手底层拨号）、扫码/OAuth 直连 HTTP 客户端及动态代理提取优先使用 IPv4（`tcp4`）；目标主机为显式 IPv6 字面量时保持双栈拨号不受影响。
 
 ## 取码熔断（v0.2.59 起）
 
@@ -308,5 +323,7 @@ data/qr
 镜像或二进制回滚不等于数据库回滚。跨版本恢复时，应同时核对程序版本和数据备份时间。
 
 ## 运行参数面板（v0.2.78）
+
+管理员可在「个人设置 → 运行参数」调整「单账号单小程序取码上限」。默认每个账号与 AppID 的组合在滚动 10 分钟内最多取码 10 次。上限可设为 0–1000，填 `0` 关闭这项次数限制。设置写入数据库，即时生效，重启后保留。触发时返回 `429`、`Retry-After` 和 `data.code_burst_limited: true`。协议错误熔断与取码最小间隔各自独立执行。
 
 取码限速、登录预算、新鲜会话窗口与动态黑名单开关/阈值可以在面板「个人设置 → 运行参数」（管理员）在线调整，也可以继续用环境变量或数据库旁的 `tuning.json`。三者的优先级：`tuning.json`（面板保存即写它，1 秒内生效并保留到重启之后）> 环境变量默认值；「恢复 env 默认」按钮删除 tuning 文件。动态黑名单的热开关与阈值不写入 tuning 文件，重启后回到 env 配置。仍需环境变量/重启的配置（密钥、鉴权数据库、监听地址、通知渠道等）不在面板范围内。

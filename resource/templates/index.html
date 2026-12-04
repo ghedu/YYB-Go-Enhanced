@@ -1043,8 +1043,8 @@
           </div>
           <div class="panel-actions">
             <button class="btn secondary" id="reloadAccountsBtn" type="button">重新加载</button>
-            <button class="btn secondary" id="mergeChannelsBtn" type="button" title="把同一个微信在不同渠道扫出的几个 ID 合并成一个多渠道账号，脚本只需保留主账号">合并渠道</button>
-            <button class="btn secondary" id="mergeAccountsBtn" type="button" title="合并误新增的重复账号：来源账号的授权移入保留的 ID，来源 ID 会被删除">合并账号</button>
+            <button class="btn secondary" id="mergeChannelsBtn" type="button" title="把同一个微信在不同渠道扫出的多个 ID 合并成一个多渠道账号，脚本与运行管理仅保留主账号">合并多渠道</button>
+            <button class="btn secondary" id="mergeAccountsBtn" type="button" title="误新增重复账号时，把来源账号的授权替换入保留的原 ID 并删除来源 ID">替换重复账号</button>
             <button class="btn secondary" id="addAccountLinkBtn" type="button" title="生成只能录入新 YYB 账号的一次性扫码链接">新增链接</button>
             <a class="btn primary" href="/scan">新增账号</a>
           </div>
@@ -1226,6 +1226,16 @@
                   <input class="input" id="qingLongSecret" type="password" autocomplete="new-password">
                   <span class="field-note" id="qingLongSecretNote">保存时会先测试连接</span>
                 </div>
+                <div class="field">
+                  <label for="qingLongServerAddr">对外服务地址</label>
+                  <input class="input" id="qingLongServerAddr" placeholder="yyb-go:8000" autocomplete="off">
+                  <span class="field-note" id="qingLongServerAddrNote">同步到面板的变量值前缀（IP:端口或域名）；留空恢复默认</span>
+                </div>
+                <div class="field">
+                  <label for="qingLongServerEnvName">面板环境变量名</label>
+                  <input class="input" id="qingLongServerEnvName" placeholder="YYB_SERVER" autocomplete="off">
+                  <span class="field-note" id="qingLongServerEnvNameNote">写入面板与托管任务的变量名，留空恢复默认 YYB_SERVER</span>
+                </div>
                 <div class="inline-actions">
                   <button class="btn primary" id="saveQingLongBtn" type="button">测试并保存</button>
                   <button class="btn secondary" id="clearQingLongBtn" type="button">清除配置</button>
@@ -1301,6 +1311,7 @@
         <div class="link-dialog-meta" id="accountLinkExpiry"></div>
         <div class="inline-actions" style="margin-top:16px">
           <a class="btn primary" id="accountLinkOpenBtn" href="#" target="_blank" rel="noopener">打开链接</a>
+          <button class="btn secondary" id="accountLinkCreateAnotherBtn" type="button" hidden>继续生成下一条</button>
           <button class="btn secondary" id="accountLinkDoneBtn" type="button">完成</button>
         </div>
         <p class="link-dialog-footnote">请勿公开转发或保存二维码。单渠道成功后失效；多渠道需点击“完成授权”，也会按原有效期到期。</p>
@@ -1330,7 +1341,8 @@
       // Ids that were already expired at the last render. It stays null until the
       // first render, so opening the page never replays failures that are old.
       expiredSeen: null,
-      syncingAccount: false
+      syncingAccount: false,
+      panelEnvName: "YYB_SERVER"
     };
 
     const $ = id => document.getElementById(id);
@@ -2071,6 +2083,8 @@
       try {
         const endpoint = selectedType ? `/api/qinglong/config?type=${encodeURIComponent($("qingLongType").value || "qinglong")}` : "/api/qinglong/config";
         const config = await api("GET", endpoint);
+        state.panelEnvName = config.server_env_name || "YYB_SERVER";
+        if (config.restricted) return;
         if (!selectedType) $("qingLongType").value = config.type || "qinglong";
         updatePanelLabels();
         $("qingLongURL").value = config.url || "";
@@ -2079,6 +2093,12 @@
         const secretLabel = config.type === "daidai" ? "App Secret" : config.type === "arcadia" ? "OpenAPI Token" : "Client Secret";
         $("qingLongSecret").placeholder = config.secret_configured ? "已配置，留空表示保留" : `请输入 ${secretLabel}`;
         $("qingLongSecretNote").textContent = config.configured ? "连接参数已保存；修改时会先测试连接" : "尚未配置；保存时会先测试连接";
+        $("qingLongServerAddr").value = config.server_customized ? (config.server_addr || "") : "";
+        $("qingLongServerAddr").placeholder = `留空使用默认：${config.server_default || "yyb-go:8000"}`;
+        $("qingLongServerAddrNote").textContent = `当前生效：${config.server_addr || config.server_default || "yyb-go:8000"}${config.server_customized ? "（已自定义，清空后保存可恢复默认）" : "（环境变量/默认）"}`;
+        $("qingLongServerEnvName").value = config.server_env_customized ? (config.server_env_name || "") : "";
+        $("qingLongServerEnvName").placeholder = `留空使用默认：${config.server_env_default || "YYB_SERVER"}`;
+        $("qingLongServerEnvNameNote").textContent = `当前生效：${state.panelEnvName}${config.server_env_customized ? "（已自定义，清空后保存可恢复默认）" : "（环境变量/默认）"}`;
       } catch (error) {
         setActivity(`读取面板配置失败：${error.message}`);
       }
@@ -2117,9 +2137,11 @@
         const result = await api("POST", "/api/qinglong/sync", { ref: String(account.id) });
         renderAccounts();
         const panelName = $("qingLongType").value === "daidai" ? "呆呆面板" : $("qingLongType").value === "arcadia" ? "Arcadia" : "青龙";
+        const envName = result.name || state.panelEnvName || "YYB_SERVER";
+        state.panelEnvName = envName;
         const number = accountNumber(account);
         const listed = result.synced_id && result.synced_id !== account.id ? `${number}（多渠道账号，面板列出主账号 ${result.synced_id}）` : number;
-        setActivity(result.added ? `账号 ${listed} 已添加到${panelName} YYB_SERVER` : `${panelName} YYB_SERVER 已包含账号 ${listed}`);
+        setActivity(result.added ? `账号 ${listed} 已添加到${panelName} ${envName}` : `${panelName} ${envName} 已包含账号 ${listed}`);
       } catch (error) {
         setActivity(`同步面板失败：${error.message}`);
         if (error.message.includes("配置")) $("qingLongSettings").open = true;
@@ -2192,11 +2214,12 @@
       $("accountLinkDialogTitle").textContent = kind === "update" ? "生成更新链接" : "生成新增链接";
       $("accountLinkDialogDescription").textContent = kind === "update"
         ? `更新 ${account.remark || account.nickname || `账号 ${account.id}`}，可为本次链接选择渠道`
-        : "可扫码添加任意未录入的 YYB 账号，复制时自动加新增提示";
+        : "可连续生成多条新增链接分别发给不同的人扫码；每条链接仅可使用一次，互不影响";
       $("accountLinkTTL").value = String(defaultMinutes);
       $("accountLinkConfigPane").hidden = false;
       $("accountLinkExistingPane").hidden = true;
       $("accountLinkResultPane").hidden = true;
+      $("accountLinkCreateAnotherBtn").hidden = true;
       const dialog = $("accountLinkDialog");
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
@@ -2223,8 +2246,11 @@
       }
       $("accountLinkTTL").setCustomValidity("");
       const button = $("accountLinkGenerateBtn");
+      const anotherButton = $("accountLinkCreateAnotherBtn");
       button.disabled = true;
       button.textContent = "正在生成";
+      anotherButton.disabled = true;
+      anotherButton.textContent = "正在生成";
       try {
         const multi = $("accountLinkMulti").checked;
         const product = kind === "update" ? (multi ? account.scan_product || "appstore" : $("accountLinkProduct").value) : "";
@@ -2237,9 +2263,10 @@
         $("accountLinkDialogTitle").textContent = `${label}已生成`;
         $("accountLinkDialogDescription").textContent = kind === "update"
           ? "复制内容已带更新提示，也可以单独打开原链接。"
-          : "复制内容已带新增账号提示，也可以单独打开原链接。";
+          : "复制内容已带新增账号提示；可继续生成下一条发给其他人，每条链接仅限使用一次。";
         $("accountLinkConfigPane").hidden = true;
         $("accountLinkResultPane").hidden = false;
+        anotherButton.hidden = kind !== "add";
         $("accountLinkURL").value = shareText;
         $("accountLinkOpenBtn").href = result.url;
         $("accountLinkExpiry").textContent = `有效期至 ${new Date(result.expires_at * 1000).toLocaleString()}。${result.allow_multi_channel ? '已开放多渠道，授权人点击“完成授权”后链接失效。' : '成功授权后链接立即失效。'}`;
@@ -2249,18 +2276,25 @@
         const existing = error.status === 409 && Array.isArray(error.data?.existing)
           ? error.data.existing : [];
         if (existing.length) {
-          $("accountLinkDialogTitle").textContent = "已有未消费链接，未创建新链接";
-          $("accountLinkDialogDescription").textContent = "为避免重复占用资源，本次请求已在生成前拦截。请直接使用现有链接，或先作废后再生成。";
+          anotherButton.hidden = true;
+          $("accountLinkDialogTitle").textContent = kind === "add"
+            ? "未消费新增链接已达上限，未创建新链接"
+            : "已有未消费链接，未创建新链接";
+          $("accountLinkDialogDescription").textContent = kind === "add"
+            ? "请先使用或作废旧链接后再继续生成。"
+            : "为避免重复占用资源，本次请求已在生成前拦截。请直接使用现有链接，或先作废后再生成。";
           $("accountLinkExistingPane").hidden = false;
           $("accountLinkResultPane").hidden = true;
           renderExistingAccountLinks(existing, true);
-          setActivity(`已有 ${existing.length} 条未消费链接，本次未创建新链接`);
+          setActivity(kind === "add" ? `已有 ${existing.length} 条未消费新增链接，已达上限` : `已有 ${existing.length} 条未消费链接，本次未创建新链接`);
         } else {
           setActivity(`${kind === "update" ? "更新" : "新增"}链接生成失败：${error.message}`);
         }
       } finally {
         button.disabled = false;
         button.textContent = "生成链接";
+        anotherButton.disabled = false;
+        anotherButton.textContent = "继续生成下一条";
       }
     }
 
@@ -2268,9 +2302,13 @@
       const pane = $("accountLinkExistingPane");
       if (!items.length) { pane.hidden = true; return; }
       pane.hidden = false;
-      $("accountLinkExistingSummary").textContent = blocked
-        ? `已拦截：该账号已有 ${items.length} 条未消费链接。使用现有链接，或作废后再生成。`
-        : `该账号已有 ${items.length} 条未消费链接。`;
+      $("accountLinkExistingSummary").textContent = pendingAccountLinkKind === "add"
+        ? (blocked
+          ? `已拦截：当前未消费的新增链接已达上限（${items.length} 条）。请先使用或作废旧链接。`
+          : `其他未消费的新增链接（共 ${items.length} 条，每条仅限使用一次，互不影响）。`)
+        : (blocked
+          ? `已拦截：该账号已有 ${items.length} 条未消费链接。使用现有链接，或作废后再生成。`
+          : `该账号已有 ${items.length} 条未消费链接。`);
       $("accountLinkExistingList").innerHTML = items.map(item => `<div class="link-dialog-existing-row"><span>链接 ${item.id}${item.allow_multi_channel ? ' · 多渠道' : item.product ? ` · ${scanChannelName(item.product)}` : ''} · 有效期至 ${new Date(item.expires_at * 1000).toLocaleString()}</span><span class="inline-actions"><button class="btn secondary" type="button" data-existing-copy="${item.id}">复制</button><a class="btn secondary" href="${item.url || '#'}" target="_blank" rel="noopener">打开</a><button class="btn secondary" type="button" data-existing-revoke="${item.id}">作废</button></span></div>`).join("");
       const account = pendingAccountLinkAccount;
       $("accountLinkExistingList").querySelectorAll("[data-existing-copy]").forEach(button => button.onclick = async () => { const item = items.find(entry => String(entry.id) === button.dataset.existingCopy); if (!item?.url) return; try { await copyText(accountLinkShareText(item.kind || pendingAccountLinkKind, account, item.url)); button.textContent = "已复制"; setTimeout(() => { button.textContent = "复制"; }, 1600); } catch { setActivity("分享内容已选中，请按 Ctrl+C"); } });
@@ -2292,7 +2330,9 @@
       try {
         const result = await api("POST", "/api/qinglong/sync-all");
         const panelName = $("qingLongType").value === "daidai" ? "呆呆面板" : $("qingLongType").value === "arcadia" ? "Arcadia" : "青龙";
-        setActivity(`${panelName} YYB_SERVER 已校验 ${result.accounts} 个账号，新增 ${result.added} 条`);
+        const envName = result.name || state.panelEnvName || "YYB_SERVER";
+        state.panelEnvName = envName;
+        setActivity(`${panelName} ${envName} 已校验 ${result.accounts} 个账号，新增 ${result.added} 条`);
       } catch (error) {
         setActivity(`批量同步面板失败：${error.message}`);
       } finally {
@@ -2305,11 +2345,12 @@
       const account = getSelectedAccount();
       if (!account) return;
       const label = `ID ${account.id}${account.remark ? `（${account.remark}）` : ""}`;
+      const envName = state.panelEnvName || "YYB_SERVER";
       const confirmed = window.confirm(
         `确认删除账号 ${label}？\n\n` +
         `将同时删除：\n` +
         `1. YYB 中该账号及登录态\n` +
-        `2. 面板 YYB_SERVER 中匹配该 ID/OpenID 的条目\n` +
+        `2. 面板 ${envName} 中匹配该 ID/OpenID 的条目\n` +
         `3. YYB 为该账号创建的专属任务\n\n` +
         `其他账号、手工维护的内容和公共任务不会删除。此操作不可撤销。`
       );
@@ -2339,10 +2380,17 @@
       button.disabled = true;
       button.textContent = "正在测试";
       try {
-        await api("PUT", "/api/qinglong/config", { type: $("qingLongType").value, url: $("qingLongURL").value, client_id: $("qingLongClientID").value, client_secret: $("qingLongSecret").value });
+        const result = await api("PUT", "/api/qinglong/config", {
+          type: $("qingLongType").value,
+          url: $("qingLongURL").value,
+          client_id: $("qingLongClientID").value,
+          client_secret: $("qingLongSecret").value,
+          server_addr: $("qingLongServerAddr").value.trim(),
+          server_env_name: $("qingLongServerEnvName").value.trim()
+        });
         await loadQingLongConfig();
         const panelName = $("qingLongType").value === "daidai" ? "呆呆面板" : $("qingLongType").value === "arcadia" ? "Arcadia" : "青龙";
-        setActivity(`${panelName}连接测试成功，配置已保存`);
+        setActivity(result?.warning || `${panelName}连接测试成功，配置已保存（变量名 ${result?.server_env_name || state.panelEnvName}）`);
       } catch (error) {
         setActivity(`面板配置保存失败：${error.message}`);
       } finally {
@@ -2484,6 +2532,7 @@
     });
     $("accountLinkDialogClose").addEventListener("click", closeAccountLinkDialog);
     $("accountLinkCancelBtn").addEventListener("click", closeAccountLinkDialog);
+    $("accountLinkCreateAnotherBtn").addEventListener("click", () => createAccountLink());
     $("accountLinkDoneBtn").addEventListener("click", closeAccountLinkDialog);
     $("accountLinkCopyBtn").addEventListener("click", async () => { try { await copyText($("accountLinkURL").value, $("accountLinkURL")); setActivity("分享内容已复制"); $("accountLinkCopyBtn").textContent = "已复制"; setTimeout(() => $("accountLinkCopyBtn").textContent = "复制分享内容", 1600); } catch { $("accountLinkURL").focus(); $("accountLinkURL").select(); setActivity("分享内容已选中，请按 Ctrl+C"); } });
     $("accountLinkDialog").addEventListener("cancel", event => { event.preventDefault(); closeAccountLinkDialog(); });

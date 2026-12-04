@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,7 @@ type Config struct {
 	QingLongClientID  string
 	QingLongSecret    string
 	QingLongServer    string
+	QingLongServerEnv string
 	QingLongRepo      string
 	QingLongRefMode   string
 	AuthDriver        string
@@ -99,6 +101,7 @@ type Config struct {
 	// set it behaves as before; a negative value switches the guard off.
 	// tuning.json overrides it at run time.
 	FreshSessionWindow time.Duration
+	RecoveryCooldown   time.Duration
 
 	// CodeDenyAppIDs adds AppIDs that code requests refuse on top of the
 	// built-in website-application AppIDs; CodeAllowAppIDs lifts a refusal and
@@ -141,10 +144,12 @@ type App struct {
 	appIDs             *appIDPolicy
 	dynamicAppIDs      *dynamicAppIDDeny
 	pacer              *accountPacer
+	codeBurst          *codeBurstLimiter
 
 	mu                sync.Mutex
 	qrSessions        map[string]*qrLoginSession
 	quickSessions     map[string]quickLoginSession
+	fleetDemoted      map[int64]fleetPenalty
 	refreshLocksMu    sync.Mutex
 	refreshLocks      map[int64]chan struct{}
 	loginMu           sync.Mutex
@@ -195,9 +200,13 @@ func NewApp(cfg Config) (*App, error) {
 	case cfg.NotifyChannel == "" || cfg.NotifyChannel == "none":
 		cfg.NotifyChannel = ""
 	case !validPushChannel(cfg.NotifyChannel):
-		return nil, errors.New("YYB_NOTIFY_CHANNEL must be serverchan, pushplus or qywx")
+		return nil, errors.New("YYB_NOTIFY_CHANNEL must be serverchan, pushplus, qywx or webhook")
 	case cfg.NotifyToken == "":
 		return nil, errors.New("YYB_NOTIFY_TOKEN is required when YYB_NOTIFY_CHANNEL is set")
+	case cfg.NotifyChannel == "webhook":
+		if _, err := validateWebhookURL(cfg.NotifyToken); err != nil {
+			return nil, errors.New("YYB_NOTIFY_TOKEN must be a valid http:// or https:// URL when YYB_NOTIFY_CHANNEL is webhook")
+		}
 	}
 	if cfg.ResourceRoot == "" {
 		cfg.ResourceRoot = filepath.Join(".", "resource")
@@ -222,6 +231,12 @@ func NewApp(cfg Config) (*App, error) {
 	}
 	if cfg.QingLongServer == "" {
 		cfg.QingLongServer = "yyb-go:8000"
+	}
+	cfg.QingLongServerEnv = strings.TrimSpace(cfg.QingLongServerEnv)
+	if cfg.QingLongServerEnv == "" {
+		cfg.QingLongServerEnv = defaultPanelServerEnvName
+	} else if !validPanelEnvVarName.MatchString(cfg.QingLongServerEnv) {
+		return nil, errors.New("YYB_QINGLONG_SERVER_ENV must be a valid environment variable name")
 	}
 	if cfg.QingLongRepo == "" {
 		cfg.QingLongRepo = "SuperNaiBA_YYB-GO-Script,525815266_YYB-Go-Enhanced/scripts"
@@ -271,10 +286,33 @@ func NewApp(cfg Config) (*App, error) {
 	poolCfg.LoginBudget = cfg.LoginBudget
 	poolCfg.LoginWindow = cfg.LoginWindow
 	poolCfg.FreshSessionWindow = cfg.FreshSessionWindow
+	poolCfg.RecoveryCooldown = cfg.RecoveryCooldown
 	pool := protocol.NewPool(poolCfg, db)
 	qrClient := qr.NewClient(cfg.RequestTimeout)
 	// The traffic limiter's configured values; tuning.json may override them at run time.
-	trafficSettings := pacingSettings{MinGap: cfg.CodeMinGap, MaxWait: cfg.CodeMaxWait, LoginBudget: cfg.LoginBudget, LoginWindow: cfg.LoginWindow, FreshWindow: protocol.EffectiveFreshWindow(cfg.FreshSessionWindow)}
+	trafficSettings := pacingSettings{
+		MinGap:           cfg.CodeMinGap,
+		MaxWait:          cfg.CodeMaxWait,
+		LoginBudget:      cfg.LoginBudget,
+		LoginWindow:      cfg.LoginWindow,
+		FreshWindow:      protocol.EffectiveFreshWindow(cfg.FreshSessionWindow),
+		RecoveryCooldown: protocol.EffectiveRecoveryCooldown(cfg.RecoveryCooldown),
+	}
+	burstLimit := defaultCodeBurstLimit
+	if raw := strings.TrimSpace(loadSetting(codeBurstLimitSettingKey, "")); raw != "" {
+		if parsed, convErr := strconv.Atoi(raw); convErr == nil && parsed >= 0 && parsed <= codeBurstMaxLimit {
+			burstLimit = parsed
+		}
+	}
+	burstWindow := defaultCodeBurstWindow
+	if raw := strings.TrimSpace(loadSetting(codeBurstWindowMSSettingKey, "")); raw != "" {
+		if parsed, convErr := strconv.ParseInt(raw, 10, 64); convErr == nil {
+			dur := time.Duration(parsed) * time.Millisecond
+			if dur >= codeBurstMinWindow && dur <= codeBurstMaxWindow {
+				burstWindow = dur
+			}
+		}
+	}
 	app := &App{
 		updates:            newUpdateChecker(cfg.UpdateProxy, cfg.UpdateVersionURL),
 		cfg:                cfg,
@@ -293,8 +331,10 @@ func NewApp(cfg Config) (*App, error) {
 		appIDs:             newAppIDPolicy(cfg.CodeDenyAppIDs, cfg.CodeAllowAppIDs, db),
 		dynamicAppIDs:      newDynamicAppIDDeny(db, cfg.CodeDynamicDenyThreshold, cfg.CodeAllowAppIDs, cfg.DisableDynamicAppIDDeny),
 		pacer:              newAccountPacer(filepath.Join(res.DB, "tuning.json"), trafficSettings),
+		codeBurst:          newCodeBurstLimiter(burstLimit, burstWindow),
 		qrSessions:         map[string]*qrLoginSession{},
 		quickSessions:      map[string]quickLoginSession{},
+		fleetDemoted:       map[int64]fleetPenalty{},
 		loginAttempts:      map[string]loginAttempt{},
 		refreshLocks:       map[int64]chan struct{}{},
 		proxyLeases:        map[int64]accountProxyLease{},
@@ -306,6 +346,7 @@ func NewApp(cfg Config) (*App, error) {
 	app.pacer.onChange = func(s pacingSettings) {
 		pool.SetLoginBudget(s.LoginBudget, s.LoginWindow)
 		pool.SetFreshSessionWindow(s.FreshWindow)
+		pool.SetRecoveryCooldown(s.RecoveryCooldown)
 	}
 	authDriver, authDSN, err := cfg.AuthDatabase()
 	if err != nil {
@@ -1205,6 +1246,9 @@ func (a *App) callWXApp(w http.ResponseWriter, r *http.Request, requirePayload b
 	if !ok {
 		return
 	}
+	if wxOperation(r.Context()) == eventlog.OpGetCode && !a.allowCodeBurst(w, acc, body.AppID) {
+		return
+	}
 	result, err := a.invokeWithFleet(r.Context(), acc, body.AppID, body.Payload, call)
 	if err != nil {
 		var expired accountExpiredError
@@ -1432,6 +1476,7 @@ func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds proto
 	if err == nil {
 		// A new authorization starts with a clean breaker.
 		a.circuit.forget(acc.ID)
+		a.clearFleetMemberPenalty(acc.ID)
 		a.events.Emit("account.scanned", eventlog.ForAccount(acc))
 	}
 	return acc, err
@@ -1530,9 +1575,15 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	}
 	proxyValue, fallbackDirect, err := a.resolveWXAppProxy(ctx, acc.ID)
 	if err != nil {
+		if protocol.IsTimeoutError(err) && timeoutFailureStage(err) == "" {
+			err = &protocol.TimeoutStageError{Stage: "proxy_resolve", Err: err}
+		}
 		return nil, fmt.Errorf("resolve account proxy: %w", err)
 	}
 	result, callErr := call(ctx, acc, appID, payload, proxyValue, fallbackDirect)
+	if protocol.IsTimeoutError(callErr) && timeoutFailureStage(callErr) == "" {
+		callErr = &protocol.TimeoutStageError{Stage: "request_budget", Err: callErr}
+	}
 	a.recordCircuitOutcome(ctx, acc, appID, op, callErr)
 	if callErr == nil {
 		// This mini-program request succeeded; forget earlier empty outcomes.
@@ -1602,7 +1653,7 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	var rejected *protocol.ManualAuthRejectedError
 	bufferRejected := errors.As(callErr, &rejected) && rejected.Code == -10
 	var networkErr net.Error
-	if ctx.Err() != nil || (!bufferRejected && (errors.Is(callErr, context.Canceled) || errors.Is(callErr, context.DeadlineExceeded) || errors.As(callErr, &networkErr) || errors.Is(callErr, io.EOF) || errors.Is(callErr, io.ErrUnexpectedEOF))) {
+	if ctx.Err() != nil || (!bufferRejected && (errors.Is(callErr, context.Canceled) || protocol.IsTimeoutError(callErr) || errors.As(callErr, &networkErr) || errors.Is(callErr, io.EOF) || errors.Is(callErr, io.ErrUnexpectedEOF))) {
 		// A failed transport does not establish that saved credentials expired.
 		// Preserve the session and original diagnostic; do not repeat a slow call.
 		return nil, callErr
@@ -1633,7 +1684,7 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 			// every API test or misclassify it as a revoked account credential.
 			return nil, callErr
 		}
-		if ctx.Err() != nil || errors.Is(bufferErr, context.Canceled) || errors.Is(bufferErr, context.DeadlineExceeded) || errors.As(bufferErr, &networkErr) || errors.Is(bufferErr, io.EOF) || errors.Is(bufferErr, io.ErrUnexpectedEOF) {
+		if ctx.Err() != nil || errors.Is(bufferErr, context.Canceled) || protocol.IsTimeoutError(bufferErr) || errors.As(bufferErr, &networkErr) || errors.Is(bufferErr, io.EOF) || errors.Is(bufferErr, io.ErrUnexpectedEOF) {
 			return nil, callErr
 		}
 	}
@@ -1675,6 +1726,7 @@ func (a *App) recordCircuitOutcome(ctx context.Context, acc *store.WechatAccount
 		return
 	}
 	outcome := circuitOther
+	var loginRejected *protocol.LoginCodeRejectedError
 	switch {
 	case callErr == nil:
 		outcome = circuitOK
@@ -1682,6 +1734,8 @@ func (a *App) recordCircuitOutcome(ctx context.Context, acc *store.WechatAccount
 		outcome = circuitAppReject
 	case errors.Is(callErr, protocol.ErrLoginCodeUnavailable):
 		outcome = circuitEmptyCode
+	case errors.As(callErr, &loginRejected) && loginRejected.Stage == "jslogin_business" && (loginRejected.Code == -12030 || loginRejected.Code == -13000):
+		outcome = circuitRiskReject
 	}
 	if scope := a.circuit.record(acc.ID, appID, op, outcome); scope != "" {
 		fields := eventlog.ForAccount(acc).WithTarget(appID, op, "")
@@ -1765,7 +1819,13 @@ func h5CodeParams(payload map[string]any) oauth.Request {
 }
 
 func (a *App) invokeGetPhoneNumber(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any, proxyValue string, fallbackDirect bool) (map[string]any, error) {
-	return a.pool.GetPhoneNumber(ctx, acc.LoginBuffer, appID, acc.ID, proxyValue, fallbackDirect, acc)
+	result, err := a.pool.GetPhoneNumber(ctx, acc.LoginBuffer, appID, acc.ID, proxyValue, fallbackDirect, acc)
+	if err == nil || !protocol.IsApplicationRequestRejection(err) {
+		return result, err
+	}
+	return a.pool.RecoverPhoneSession(ctx, acc, appID, proxyValue, fallbackDirect, err, func(ctx context.Context) (string, error) {
+		return a.fetchAccountLoginBuffer(ctx, acc)
+	})
 }
 
 func (a *App) invokeOperateWXData(ctx context.Context, acc *store.WechatAccount, appID string, payload map[string]any, proxyValue string, fallbackDirect bool) (map[string]any, error) {
