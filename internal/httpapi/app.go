@@ -415,7 +415,7 @@ func (a *App) Handler() http.Handler {
 	}
 
 	router := gin.New()
-	router.Use(a.logRequests(), gin.Logger(), gin.Recovery())
+	router.Use(a.logRequests(), accessLogger(), gin.Recovery())
 
 	router.Any("/login", gin.WrapF(a.handleLogin))
 	router.Any("/register", gin.WrapF(a.handleRegister))
@@ -460,7 +460,16 @@ func (a *App) Handler() http.Handler {
 	protocolRoutes.Any("/wx/mpgeta8key", gin.WrapF(a.handleWXMPGetA8Key))
 	protocolRoutes.Any("/wx/appmsgext", gin.WrapF(a.handleWXAppMsgExt))
 	protocolRoutes.Any("/wx/appmsglike", gin.WrapF(a.handleWXAppMsgLike))
-	router.Any("/openapi.json", gin.WrapF(a.handleOpenAPI))
+	docRoutes := router.Group("", a.requireDocumentationSession())
+	docRoutes.Any("/openapi.json", gin.WrapF(a.handleOpenAPI))
+	// Match the trailing slash explicitly so Gin cannot redirect before auth.
+	docRoutes.Any("/openapi.json/", func(c *gin.Context) {
+		writeError(c.Writer, http.StatusNotFound, "not found")
+	})
+	docRoutes.Any("/docs", func(c *gin.Context) {
+		c.Redirect(http.StatusFound, "/docs/index.html")
+	})
+	docRoutes.Any("/docs/*path", gin.WrapF(a.handleDocs))
 	router.GET("/integration/module-manifest.json", gin.WrapF(a.handleIntegrationManifest))
 	router.GET("/integration/accounts", gin.WrapF(a.handleIntegrationAccounts))
 	router.GET("/integration/accounts/proxy", gin.WrapF(a.handleIntegrationAccountProxy))
@@ -504,10 +513,6 @@ func (a *App) Handler() http.Handler {
 	router.Any("/scan", gin.WrapF(a.handleScan))
 	router.Any("/proxies", gin.WrapF(a.handleProxiesPage))
 	router.Any("/runs", gin.WrapF(a.handleRuns))
-	router.Any("/docs", func(c *gin.Context) {
-		c.Redirect(http.StatusMovedPermanently, "/docs/index.html")
-	})
-	router.Any("/docs/*path", gin.WrapF(a.handleDocs))
 	router.Any("/qr", gin.WrapF(a.handleQRRoot))
 	router.Any("/qr/*path", gin.WrapF(a.handleQR))
 	router.Any("/quick-login", gin.WrapF(a.handleQuickLoginRoot))
@@ -598,7 +603,7 @@ func (a *App) handleDocs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/docs/" {
-		http.Redirect(w, r, "/docs/index.html", http.StatusMovedPermanently)
+		http.Redirect(w, r, "/docs/index.html", http.StatusFound)
 		return
 	}
 	swaggerDocsHandler.ServeHTTP(w, r)
@@ -643,6 +648,12 @@ func (a *App) handleQRRoot(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if normalizedBody.ScanOnly && normalizedBody.ProviderProfileID != nil && normalizedBody.RegionCity != "" {
+		if err := a.verifyRegionalScanExit(ctx, resolvedProxy, normalizedBody); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
 	}
 	img, err := client.GetQRCodeImageForProduct(ctx, product)
 	if err != nil {
@@ -786,7 +797,7 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, err.Error())
 			return
 		}
-		acc, err := a.storeFromScan(r.Context(), result.LoginBuffer, result.Credentials, userInfo)
+		acc, err := a.storeFromScan(r.Context(), result.LoginBuffer, result.Credentials, userInfo, login.ProxyIn.ScanOnly)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -1467,13 +1478,17 @@ func (a *App) serveAvatar(w http.ResponseWriter, r *http.Request, acc *store.Wec
 	writeError(w, http.StatusNotFound, "no avatar")
 }
 
-func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds protocol.LoginBufferCredentials, userInfo map[string]any) (*store.WechatAccount, error) {
+func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds protocol.LoginBufferCredentials, userInfo map[string]any, scanOnly ...bool) (*store.WechatAccount, error) {
 	openid := creds.OpenID
 	nick := pickNickname(userInfo, creds.Nickname)
 	avatar := a.resolveAvatar(ctx, openid, userInfo)
 	status := "alive"
-	acc, err := a.db.UpsertAccount(ctx, openid, loginBuffer, stringPtrMaybe(nick), stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, creds.ToMapForScan(), &status)
+	acc, err := a.db.UpsertAccount(ctx, openid, loginBuffer, stringPtrMaybe(nick), stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, creds.ToMapForScan(), &status, scanOnly...)
 	if err == nil {
+		if len(scanOnly) > 0 && scanOnly[0] {
+			a.invalidateProxyLease(acc.ID)
+			a.clearKeepAliveRetry(acc.ID)
+		}
 		// A new authorization starts with a clean breaker.
 		a.circuit.forget(acc.ID)
 		a.clearFleetMemberPenalty(acc.ID)

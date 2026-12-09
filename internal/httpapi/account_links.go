@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"yyb_go/internal/eventlog"
-	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
 )
 
@@ -142,12 +141,13 @@ func (a *App) handleAccountLinksAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Kind              string `json:"kind"`
-		Ref               string `json:"ref"`
-		TTLSeconds        int64  `json:"ttl_seconds"`
-		Product           string `json:"product"`
-		ConfirmSwitch     bool   `json:"confirm_switch"`
-		AllowMultiChannel bool   `json:"allow_multi_channel"`
+		Kind               string `json:"kind"`
+		Ref                string `json:"ref"`
+		TTLSeconds         int64  `json:"ttl_seconds"`
+		Product            string `json:"product"`
+		ConfirmSwitch      bool   `json:"confirm_switch"`
+		AllowMultiChannel  bool   `json:"allow_multi_channel"`
+		ScanProxyProfileID *int64 `json:"scan_proxy_profile_id"`
 	}
 	if err := decodeOptionalJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -172,6 +172,12 @@ func (a *App) handleAccountLinksAPI(w http.ResponseWriter, r *http.Request) {
 	account, ok := a.resolveAccountRef(w, r, body.Ref)
 	if !ok {
 		return
+	}
+	if body.ScanProxyProfileID != nil {
+		if !a.isRegionalScanProfile(r.Context(), *body.ScanProxyProfileID) {
+			writeError(w, 422, "请选择可用的品赞或巨量配置档")
+			return
+		}
 	}
 	product := body.Product
 	if product == "" && body.Kind == accountLinkKindUpdate {
@@ -260,7 +266,7 @@ func (a *App) handleAccountLinksAPI(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	link, err := a.db.CreateAccountLinkWithChannels(r.Context(), tokenHash, a.encryptAccountLinkToken(rawToken), body.Kind, account.ID, ownerUserID, expectedOpenID, time.Now().Add(time.Duration(body.TTLSeconds)*time.Second).Unix(), product, body.ConfirmSwitch && !body.AllowMultiChannel, body.AllowMultiChannel, primaryID)
+	link, err := a.db.CreateAccountLinkWithChannels(r.Context(), tokenHash, a.encryptAccountLinkToken(rawToken), body.Kind, account.ID, ownerUserID, expectedOpenID, time.Now().Add(time.Duration(body.TTLSeconds)*time.Second).Unix(), product, body.ConfirmSwitch && !body.AllowMultiChannel, body.AllowMultiChannel, primaryID, body.ScanProxyProfileID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -330,6 +336,7 @@ func (a *App) decryptAccountLinkToken(value string) (string, error) {
 func (a *App) accountLinkManagementJSON(r *http.Request, item store.AccountLinkRecord) map[string]any {
 	entry := map[string]any{"id": item.ID, "kind": item.Kind, "account_id": item.AccountID, "owner_user_id": item.OwnerUserID, "expires_at": item.ExpiresAt, "created_at": item.CreatedAt, "status": item.Status, "used_at": item.UsedAt, "revoked_at": item.RevokedAt, "url": "", "product": item.TargetProduct}
 	entry["allow_multi_channel"] = item.AllowMultiChannel
+	entry["scan_proxy_profile_id"] = item.ScanProxyProfileID
 	if item.TokenCiphertext != "" {
 		if token, err := a.decryptAccountLinkToken(item.TokenCiphertext); err == nil && validAccountLinkToken(token) {
 			entry["url"] = a.accountLinkURL(r, token)
@@ -517,6 +524,10 @@ func (a *App) handleAccountLink(w http.ResponseWriter, r *http.Request) {
 		a.handleAccountLinkQRCreate(w, r, link)
 		return
 	}
+	if parts[1] == "regions" && len(parts) == 2 {
+		a.handleAccountLinkRegions(w, r, link)
+		return
+	}
 	if parts[1] == "finish" && len(parts) == 2 {
 		a.finishMultiAccountLink(w, r, token)
 		return
@@ -537,7 +548,8 @@ func (a *App) handleAccountLink(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 500, "读取授权进度失败")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"product": product, "source_product": base.Public().ScanProduct, "switch_confirmed": link.SwitchConfirmed, "locked": false, "kind": link.Kind, "target": firstAccountLabel(base.Remark, base.Nickname), "account_id": base.ID, "expires_at": link.ExpiresAt, "allow_multi_channel": link.AllowMultiChannel, "completed_channels": scans})
+		_, regionalProxy := a.accountLinkRegionalProfile(r.Context(), link)
+		writeJSON(w, 200, map[string]any{"product": product, "source_product": base.Public().ScanProduct, "switch_confirmed": link.SwitchConfirmed, "locked": false, "kind": link.Kind, "target": firstAccountLabel(base.Remark, base.Nickname), "account_id": base.ID, "expires_at": link.ExpiresAt, "allow_multi_channel": link.AllowMultiChannel, "completed_channels": scans, "regional_proxy": regionalProxy, "regional_proxy_required": link.ScanProxyProfileID != nil})
 		return
 	}
 	if len(parts) != 4 || parts[1] != "qr" {
@@ -583,6 +595,10 @@ func (a *App) handleAccountLink(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := login.Client.PollQRCode(r.Context(), login.Session)
 		if err != nil {
+			if login.ProxyIn.ScanOnly {
+				writeError(w, http.StatusBadGateway, "地区代理轮询失败，必要时请重新生成二维码")
+				return
+			}
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
@@ -612,8 +628,9 @@ func (a *App) handleAccountLinkQRCreate(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var body struct {
-		Product       string `json:"product"`
-		ConfirmSwitch bool   `json:"confirm_switch"`
+		Product       string          `json:"product"`
+		ConfirmSwitch bool            `json:"confirm_switch"`
+		Region        *linkScanRegion `json:"region"`
 	}
 	if err := decodeOptionalJSON(r, &body); err != nil {
 		writeError(w, 400, "请求格式错误")
@@ -631,21 +648,17 @@ func (a *App) handleAccountLinkQRCreate(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	a.pruneQR()
-	proxyValue, fallbackDirect, err := a.resolveAccountProxy(r.Context(), base.ID)
+	client, status, err := a.accountLinkQRClient(r.Context(), link, body.Region)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "解析账号代理失败："+err.Error())
+		writeError(w, status, err.Error())
 		return
-	}
-	client := a.qr
-	if proxyValue != "" {
-		client, err = qr.NewClientWithProxy(a.cfg.RequestTimeout, proxyValue, fallbackDirect)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
-			return
-		}
 	}
 	img, err := client.GetQRCodeImageForProduct(r.Context(), product)
 	if err != nil {
+		if body.Region != nil {
+			writeError(w, http.StatusBadGateway, "通过地区代理生成二维码失败，可重新生成")
+			return
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -654,6 +667,7 @@ func (a *App) handleAccountLinkQRCreate(w http.ResponseWriter, r *http.Request, 
 		Session: img.Session, Client: client, ImageBytes: append([]byte(nil), img.ImageBytes...),
 		AccountLinkID: link.ID, AccountLinkMode: link.Kind, BaseAccountID: link.AccountID,
 		AccountLinkHash: link.TokenHash,
+		ProxyIn:         accountProxyIn{ScanOnly: body.Region != nil},
 		SwitchConfirmed: switching && confirmed,
 	}
 	a.mu.Unlock()
@@ -709,6 +723,10 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 	}
 	result, err := a.getLoginBufferWithRetry(r.Context(), login)
 	if err != nil {
+		if login.ProxyIn.ScanOnly {
+			writeError(w, http.StatusConflict, "buffer not ready: 地区代理授权尚未完成")
+			return
+		}
 		writeError(w, http.StatusConflict, "buffer not ready: "+err.Error())
 		return
 	}
@@ -778,7 +796,7 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 		}
 		nick := pickNickname(userInfo, result.Credentials.Nickname)
 		avatar := a.resolveAvatar(r.Context(), result.Credentials.OpenID, userInfo)
-		acc, err := a.db.UpdateAccountFromLink(r.Context(), link, result.Credentials.OpenID, result.LoginBuffer, stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, result.Credentials.ToMapForScan())
+		acc, err := a.db.UpdateAccountFromLink(r.Context(), link, result.Credentials.OpenID, result.LoginBuffer, stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, result.Credentials.ToMapForScan(), login.ProxyIn.ScanOnly)
 		<-lock
 		if errors.Is(err, store.ErrAccountIdentityConflict) {
 			writeError(w, 409, "该渠道身份已属于其他账号，请先处理重复账号；原账号未修改")
@@ -822,7 +840,7 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	acc, err := a.storeFromScan(r.Context(), result.LoginBuffer, result.Credentials, userInfo)
+	acc, err := a.storeFromScan(r.Context(), result.LoginBuffer, result.Credentials, userInfo, login.ProxyIn.ScanOnly)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -834,8 +852,9 @@ func (a *App) confirmAccountLinkQR(w http.ResponseWriter, r *http.Request, token
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	if link.Kind == accountLinkKindAdd && !existed {
-		if err := a.db.CopyAccountProxySetting(r.Context(), link.AccountID, acc.ID); err != nil {
+	if link.Kind == accountLinkKindAdd && !existed && !login.ProxyIn.ScanOnly {
+		err := a.db.CopyAccountProxySetting(r.Context(), link.AccountID, acc.ID)
+		if err != nil {
 			_ = a.db.DeleteAccount(r.Context(), acc.ID)
 			writeError(w, http.StatusInternalServerError, "复制基础账号代理失败："+err.Error())
 			return

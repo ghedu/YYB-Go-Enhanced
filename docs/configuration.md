@@ -152,6 +152,8 @@ Authorization: Bearer <token>
 
 未设置时保留旧版兼容行为，因此更应把接口限制在可信内网、VPN 或受控反向代理后。
 
+v0.3.18 起，`/openapi.json`、`/docs` 和 Swagger 页面资源仅在网页登录后可访问。未登录、会话失效，或未启用网页登录时返回 404。使用反代或 CDN 的部署，应清除旧版本文档缓存并保留登录 Cookie 与 `Cache-Control: no-store`。协议接口仍单独校验协议令牌。排查异常请求时，访问日志记录路由模板与 HTTP 状态，反代部署请结合反代日志确认来源。
+
 ### 控制面集成令牌
 
 `YYB_INTEGRATION_TOKEN` 用于可信控制面调用集成接口，与网页登录密码、面板 Client Secret 和协议接口令牌不是同一种凭据：
