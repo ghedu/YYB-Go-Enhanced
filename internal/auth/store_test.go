@@ -184,3 +184,31 @@ func TestRecoverAdminPasswordRollsBackWhenSessionDeletionFails(t *testing.T) {
 		t.Fatalf("password was changed despite failed transaction: %v", err)
 	}
 }
+
+func TestValidateRegistrationPasswordRequiresThreeKinds(t *testing.T) {
+	valid := []string{
+		"Abcdefgh1!",
+		"abcdefgh1!",
+		"ABCDEFGH1!",
+		"ABCDEFGHab!",
+		"ABCDEFGHabi1",
+	}
+	for _, password := range valid {
+		if err := ValidateRegistrationPassword(password); err != nil {
+			t.Errorf("ValidateRegistrationPassword(%q) error = %v", password, err)
+		}
+	}
+	invalid := []string{
+		"abcdefghij",
+		"ABCDEFGHIJ",
+		"1234567890",
+		"!!!!!!!!!!",
+		"Abcdefg!",
+		strings.Repeat("Aa1!", 33),
+	}
+	for _, password := range invalid {
+		if err := ValidateRegistrationPassword(password); err == nil {
+			t.Errorf("ValidateRegistrationPassword(%q) accepted weak password", password)
+		}
+	}
+}

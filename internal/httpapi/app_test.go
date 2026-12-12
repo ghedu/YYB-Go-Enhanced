@@ -331,7 +331,7 @@ func TestSQLiteAuthFirstRegistrationAndUnauthorizedAPI(t *testing.T) {
 	}
 
 	register := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"username":"owner","displayName":"Owner","password":"owner-password"}`))
+	request := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"username":"owner","displayName":"Owner","password":"OwnerPass1!"}`))
 	request.Header.Set("Content-Type", "application/json")
 	handler.ServeHTTP(register, request)
 	if register.Code != http.StatusCreated {
@@ -376,7 +376,7 @@ func TestSQLite普通用户CanUsePlatformPages(t *testing.T) {
 	handler := app.Handler()
 
 	register := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"username":"admin","displayName":"Admin","password":"admin-password"}`))
+	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"username":"admin","displayName":"Admin","password":"AdminPass1!"}`))
 	req.Header.Set("Content-Type", "application/json")
 	handler.ServeHTTP(register, req)
 	if register.Code != http.StatusCreated {
@@ -429,7 +429,7 @@ func TestSQLite普通用户账号隔离AndAdminCanInspectOwnership(t *testing.T)
 	handler := app.Handler()
 
 	adminRegister := httptest.NewRecorder()
-	adminRequest := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"username":"admin","displayName":"Admin","password":"admin-password"}`))
+	adminRequest := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"username":"admin","displayName":"Admin","password":"AdminPass1!"}`))
 	adminRequest.Header.Set("Content-Type", "application/json")
 	handler.ServeHTTP(adminRegister, adminRequest)
 	adminCookie := adminRegister.Result().Cookies()[0]
@@ -524,5 +524,31 @@ func TestSQLite普通用户账号隔离AndAdminCanInspectOwnership(t *testing.T)
 		if blocked.Code != http.StatusNotFound {
 			t.Fatalf("member foreign account request %s %s status = %d body=%s", testRequest.method, testRequest.path, blocked.Code, blocked.Body.String())
 		}
+	}
+}
+
+func TestRegisterRejectsPasswordWithFewerThanThreeKinds(t *testing.T) {
+	t.Setenv("GIN_MODE", "test")
+	app, err := NewApp(Config{ResourceRoot: t.TempDir(), AuthDriver: "sqlite"})
+	if err != nil {
+		t.Fatalf("NewApp() error = %v", err)
+	}
+	defer app.Close()
+	handler := app.Handler()
+
+	weak := httptest.NewRecorder()
+	weakReq := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"username":"owner","displayName":"Owner","password":"abcdefghij"}`))
+	weakReq.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(weak, weakReq)
+	if weak.Code != http.StatusBadRequest || !strings.Contains(weak.Body.String(), "任意三类") {
+		t.Fatalf("weak register status = %d body = %s", weak.Code, weak.Body.String())
+	}
+
+	strong := httptest.NewRecorder()
+	strongReq := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"username":"owner","displayName":"Owner","password":"OwnerPass1!"}`))
+	strongReq.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(strong, strongReq)
+	if strong.Code != http.StatusCreated {
+		t.Fatalf("strong register status = %d body = %s", strong.Code, strong.Body.String())
 	}
 }

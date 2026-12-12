@@ -183,6 +183,10 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "请求格式错误")
 		return
 	}
+	if err := auth.ValidateRegistrationPassword(body.Password); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
 	user, err := a.auth.RegisterUser(r.Context(), body.Username, body.DisplayName, body.Password)
 	if err != nil {
 		writeError(w, 400, err.Error())

@@ -15,7 +15,7 @@
     <form id="form">
       <div class="field"><label for="username">用户名</label><input class="input" id="username" autocomplete="username" pattern="[a-z0-9_.-]{3,64}" required><small>3-64 位小写字母、数字、点、下划线或连字符</small></div>
       <div class="field"><label for="displayName">显示名</label><input class="input" id="displayName" autocomplete="name" maxlength="100" required></div>
-      <div class="field"><label for="password">密码</label><input class="input" id="password" type="password" autocomplete="new-password" minlength="10" required><small>至少 10 个字符</small></div>
+      <div class="field"><label for="password">密码</label><input class="input" id="password" type="password" autocomplete="new-password" minlength="10" required><small>10-128 个字符，且大写字母、小写字母、数字、特殊符号中任意三类</small></div>
       <div class="form-error" id="error" role="alert"></div>
       <button class="btn primary" id="submit" type="submit">注册并登录</button>
     </form>
@@ -25,7 +25,7 @@
 </main>
 <script>
 const $=id=>document.getElementById(id);
-$('form').onsubmit=async e=>{e.preventDefault();$('error').textContent='';$('submit').disabled=true;try{const response=await fetch('/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('username').value,displayName:$('displayName').value,password:$('password').value})}),json=await response.json();if(!response.ok||json.code!==0)throw new Error(json.msg||'注册失败');location.href=json.data.next||'/settings'}catch(error){$('error').textContent=error.message;$('submit').disabled=false}};
+$('form').onsubmit=async e=>{e.preventDefault();$('error').textContent='';const pw=$('password').value;const kinds=[/[A-Z]/,/[a-z]/,/\d/,/[^A-Za-z0-9\s]/].filter(re=>re.test(pw)).length;if(pw.length<10||pw.length>128||kinds<3){$('error').textContent='密码需 10-128 个字符，并包含大写字母、小写字母、数字、特殊符号中的任意三类';return}$('submit').disabled=true;try{const response=await fetch('/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('username').value,displayName:$('displayName').value,password:pw})}),json=await response.json();if(!response.ok||json.code!==0)throw new Error(json.msg||'注册失败');location.href=json.data.next||'/settings'}catch(error){$('error').textContent=error.message;$('submit').disabled=false}};
 </script>
 </body>
 </html>

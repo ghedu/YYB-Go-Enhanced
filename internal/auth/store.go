@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	_ "github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/bcrypt"
@@ -747,6 +748,37 @@ func ValidateUsername(value string) error {
 func ValidatePassword(value string) error {
 	if len(value) < 10 || len(value) > 128 {
 		return errors.New("密码长度应为 10-128 个字符")
+	}
+	return nil
+}
+
+// ValidateRegistrationPassword enforces the registration policy: 10-128
+// characters and at least three of uppercase, lowercase, digit, and symbol.
+func ValidateRegistrationPassword(value string) error {
+	if err := ValidatePassword(value); err != nil {
+		return err
+	}
+	upper, lower, digit, symbol := false, false, false, false
+	for _, r := range value {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= 'a' && r <= 'z':
+			lower = true
+		case r >= '0' && r <= '9':
+			digit = true
+		case !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsSpace(r):
+			symbol = true
+		}
+	}
+	kinds := 0
+	for _, ok := range []bool{upper, lower, digit, symbol} {
+		if ok {
+			kinds++
+		}
+	}
+	if kinds < 3 {
+		return errors.New("密码需包含大写字母、小写字母、数字、特殊符号中的任意三类")
 	}
 	return nil
 }
