@@ -78,7 +78,7 @@
     async function load() { const data = await api("/api/auth/me"); if(data.auth_enabled === false){ ['profileForm','passwordForm','sessions'].forEach(id=>$(id).closest('.card').hidden=true);document.querySelector('h1').textContent='扫码设置';document.querySelector('.page-title p').textContent='设置本机默认扫码渠道。';return; } const me=data.user; $("username").value = me.username; $("displayName").value = me.display_name; const sessionData = await api("/api/auth/sessions"); $("sessions").innerHTML = sessionData.sessions.map(session => `<div class="session"><div><strong>${session.id === sessionData.current_session_id ? "当前会话" : "其他会话"}</strong><small>${escapeHTML(session.ip_address || "-")} · ${escapeHTML(session.user_agent || "未知设备")}</small></div><small>${new Date(session.last_seen_at).toLocaleString("zh-CN", { hour12: false })}</small></div>`).join("") || '<div class="notice">没有有效会话</div>'; }
     $("profileForm").onsubmit = async event => { event.preventDefault(); try { await api("/api/auth/profile", { method: "PUT", body: JSON.stringify({ display_name: $("displayName").value.trim() }) }); notice("profileNotice", "基本信息已保存"); } catch (error) { notice("profileNotice", error.message, false); } };
     $("passwordForm").onsubmit = async event => { event.preventDefault(); try { await api("/api/auth/password", { method: "PUT", body: JSON.stringify({ current_password: $("currentPassword").value, new_password: $("newPassword").value }) }); event.target.reset(); notice("passwordNotice", "密码已更新，其他会话已注销"); } catch (error) { notice("passwordNotice", error.message, false); } };
-    $("clearSessions").onclick = async () => { try { await api("/api/auth/sessions", { method: "DELETE" }); await load(); loadOAuth().catch(()=>{$('qqCard').hidden=true;}); } catch (error) { alert(error.message); } };
+    $("clearSessions").onclick = async () => { try { await api("/api/auth/sessions", { method: "DELETE" }); await load(); } catch (error) { alert(error.message); } };
     async function loadRuntime() {
       const data = await api('/api/runtime-settings');
       const e = data.effective;
@@ -136,7 +136,7 @@
     $('clearLearned').onclick = async () => { try { await api('/api/appid-deny', { method: 'POST', body: new URLSearchParams({ action: 'clear_learned' }).toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }); policyData = await api('/api/appid-deny'); renderPolicy(); notice('policyNotice', '动态学习名单已清空'); } catch (error) { notice('policyNotice', error.message, false); } };
     $('appidPolicyCard').addEventListener('click', event => { const chip = event.target.closest('[data-action]'); if (chip) policyAction(chip.dataset.action, chip.dataset.appid); });
     loadPolicy().catch(() => {});
-    load().catch(() => { location.href = "/login"; });
+    load().then(() => loadOAuth().catch(()=>{$('qqCard').hidden=true;})).catch(() => { location.href = "/login"; });
   </script>
   <script src="/static/js/platform.js?v=20261103-skin"></script>
 </body>

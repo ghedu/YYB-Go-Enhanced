@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -48,5 +49,19 @@ func TestQQStatusAndLoginEntry(t *testing.T) {
 	location := rec.Header().Get("Location")
 	if !strings.HasPrefix(location, qqAuthorizeURL) || !strings.Contains(location, "client_id=101335729") || !strings.Contains(location, "state=") {
 		t.Fatalf("QQ login location = %s", location)
+	}
+}
+
+func TestSettingsPageInitializesQQBindingState(t *testing.T) {
+	html, err := os.ReadFile("../../resource/templates/settings.html")
+	if err != nil {
+		t.Fatalf("read settings template: %v", err)
+	}
+	text := string(html)
+	if !strings.Contains(text, "load().then(() => loadOAuth().catch(") {
+		t.Fatal("settings page does not initialize QQ binding state on initial load")
+	}
+	if strings.Contains(text, "await load(); loadOAuth()") {
+		t.Fatal("QQ binding state is still initialized from the session button handler")
 	}
 }
