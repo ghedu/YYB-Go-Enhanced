@@ -134,9 +134,10 @@ type App struct {
 	oauthH5Invoke      wxappCall
 	checkLogin         func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error)
 	fetchLoginBuffer   func(context.Context, protocol.LoginBufferCredentials) (string, error)
-	exchangeAuthCode   func(context.Context, string) (protocol.LoginBufferResult, error)
+	exchangeAuthCode   func(context.Context, string, string) (protocol.LoginBufferResult, error)
 	fetchUserInfo      func(context.Context, protocol.LoginBufferCredentials) (map[string]any, error)
 	prepareScanSession func(context.Context, *store.WechatAccount, string, bool) error
+	renewNativeSession func(context.Context, *store.WechatAccount, string, time.Duration, time.Duration, bool) (bool, error)
 	qinglong           *qingLongClient
 	auth               *auth.Store
 	notifier           *offlineNotifier
@@ -239,7 +240,7 @@ func NewApp(cfg Config) (*App, error) {
 		return nil, errors.New("YYB_QINGLONG_SERVER_ENV must be a valid environment variable name")
 	}
 	if cfg.QingLongRepo == "" {
-		cfg.QingLongRepo = "SuperNaiBA_YYB-GO-Script,525815266_YYB-Go-Enhanced/scripts"
+		cfg.QingLongRepo = defaultQingLongRepo
 	}
 	if cfg.SessionDuration <= 0 {
 		cfg.SessionDuration = 7 * 24 * time.Hour
@@ -737,6 +738,9 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := login.Client.PollQRCode(r.Context(), login.Session)
 		if err != nil {
+			if writeCallbackError(w, err) {
+				return
+			}
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
@@ -766,7 +770,7 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := a.getLoginBufferWithRetry(r.Context(), login)
 		if err != nil {
-			writeError(w, http.StatusConflict, "buffer not ready: "+err.Error())
+			writeBufferError(w, err, login.ProxyIn.ScanOnly)
 			return
 		}
 		// A refresh/cancel may have removed this session while the OAuth
@@ -1615,7 +1619,10 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		return nil, store.ErrAccountAuthorizationChanged
 	}
 	if acc.SessionOnly() {
-		if errors.Is(callErr, protocol.ErrCachedSessionUnavailable) {
+		var aaRejected *protocol.AutoAuthRejectedError
+		nativeExpired := errors.Is(callErr, protocol.ErrCachedSessionUnavailable) ||
+			(errors.As(callErr, &aaRejected) && aaRejected.Stage == "business" && aaRejected.Code == -13 && !a.pool.HasReusableSession(ctx, acc.ID, proxyValue))
+		if nativeExpired {
 			applied, err := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, "expired")
 			if err != nil {
 				return nil, err
@@ -1629,27 +1636,65 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		// A request using the retained PSK cannot trigger OAuth or ManualAuth.
 		return nil, callErr
 	}
-	if protocol.ProviderOf(acc) == "ldplayer" {
-		var ticket *protocol.ManualAuthRejectedError
-		if errors.As(callErr, &ticket) && ticket.Code == -10 {
-			// There is no verified ticket reissue endpoint for LDPlayer. Do not
-			// replay a definitively rejected scan ticket on every script call.
-			status := "expired"
-			if a.pool.HasReusableSession(ctx, acc.ID, proxyValue) {
-				status = store.StatusSessionOnly
-			}
-			applied, err := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, status)
+	if protocol.IsNativeOnlyAccount(acc) {
+		var aaRejected *protocol.AutoAuthRejectedError
+		nativeExhausted := errors.Is(callErr, protocol.ErrCachedSessionUnavailable) ||
+			(errors.As(callErr, &aaRejected) && aaRejected.Stage == "business" && aaRejected.Code == -13 && !a.pool.HasReusableSession(ctx, acc.ID, proxyValue))
+		if nativeExhausted {
+			applied, err := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, "expired")
 			if err != nil {
-				return nil, errors.Join(callErr, err)
+				return nil, err
 			}
 			if !applied {
 				return nil, store.ErrAccountAuthorizationChanged
 			}
-			a.notifyOffline(acc, status, callErr)
+			a.notifyOffline(acc, "expired", callErr)
 			return nil, accountExpiredError{accountID: acc.ID, openid: acc.OpenID, cause: callErr}
+		}
+		if protocol.ProviderOf(acc) == "ldplayer" {
+			var ticket *protocol.ManualAuthRejectedError
+			if errors.As(callErr, &ticket) && ticket.Code == -10 {
+				// There is no verified ticket reissue endpoint for LDPlayer. Do not
+				// replay a definitively rejected scan ticket on every script call.
+				status := "expired"
+				if a.pool.HasReusableSession(ctx, acc.ID, proxyValue) {
+					status = store.StatusSessionOnly
+				}
+				applied, err := a.db.ApplyCredentialRefresh(ctx, acc, "", nil, status)
+				if err != nil {
+					return nil, errors.Join(callErr, err)
+				}
+				if !applied {
+					return nil, store.ErrAccountAuthorizationChanged
+				}
+				a.notifyOffline(acc, status, callErr)
+				return nil, accountExpiredError{accountID: acc.ID, openid: acc.OpenID, cause: callErr}
+			}
 		}
 	}
 	if op == eventlog.OpH5Code {
+		// Before any H5 authorization request has been sent, a stale saved
+		// login_buffer returning ManualAuth -10 can safely fetch one fresh
+		// login_buffer without rotating OAuth credentials (#178). Once an H5
+		// attempt has started (H5AuthorizationAttemptError), never replay.
+		var h5Attempt *protocol.H5AuthorizationAttemptError
+		var manualRejected *protocol.ManualAuthRejectedError
+		if ctx.Err() == nil && !errors.As(callErr, &h5Attempt) && errors.As(callErr, &manualRejected) && manualRejected.Code == -10 {
+			if !a.pool.AllowLogin(acc.ID, protocol.ProviderOf(acc)) {
+				return nil, errors.Join(callErr, errLoginBudget)
+			}
+			buffer, bufferErr := a.fetchAccountLoginBuffer(ctx, acc)
+			if bufferErr != nil {
+				return nil, errors.Join(callErr, fmt.Errorf("fetch fresh login buffer: %w", bufferErr))
+			}
+			fresh := *acc
+			fresh.LoginBuffer = buffer
+			result, retryErr := call(ctx, &fresh, appID, payload, proxyValue, fallbackDirect)
+			if retryErr != nil {
+				return nil, errors.Join(callErr, fmt.Errorf("retry with fresh login buffer: %w", retryErr))
+			}
+			return result, nil
+		}
 		// An H5 authorization confirmation can issue a one-time code, so a
 		// failed request is never replayed after a forced refresh and never
 		// touches the account's credentials: whatever happened upstream is

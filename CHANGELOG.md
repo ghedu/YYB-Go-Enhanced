@@ -2,6 +2,32 @@
 
 本项目按实际提交时间记录主要功能变化，便于部署后确认版本内容。
 
+## v0.3.21 - 2026-12-12
+
+- 修复应用宝（`appstore`）微信扫码与电脑微信快捷登录在 `pcyyb_oauth` 回调阶段返回 HTTP 403 / 缺少登录 Cookie 的协议失效问题（#198、#197）：
+  - 对齐腾讯 `2026-12-11` 上线的新版 `pcyyb_oauth` 网关校验，为每次扫码与快捷登录会话动态生成独立的 32 位十六进制 `state`/`guid` 与 36 位十六进制 `qimei36`，并在回调请求中补齐官方客户端 `User-Agent`（含 `YYBAppClient/5.10.7600.6722`）、`Referer: https://open.weixin.qq.com/` 以及 `Cookie: guid=<state>; qimei36=<36-hex>`（无需写死或手工登记设备 `guid`）；
+  - 规范编码 `redirect_uri` 并阻止一次性 OAuth `code` 在失败时被前端/服务端重复提交，上游回调拒绝时返回明确的非重试 HTTP 422 诊断提示与界面终止态，同时优化扫码页与快速登录模式切换交互。
+- 修复 QQ 浏览器（`qbbrowser`）渠道易掉线与恢复链路缺口：
+  - 按需取码/取手机号恢复（`code_recovery`）补充识别 `GetWxLoginBuffer` 返回的 `*qbbrowser.TokenRejectedError`（`code=10002`），在 2 小时 `access_token` 过期时自动触发 `qbbrowser` 凭据刷新与换票重试；
+  - 补齐原生 `AutoAuth (cmd 3198)` 保活与热备恢复：无 `wx_refresh_token` 的扩展推送账号纳入 18 小时周期（或 PSK 剩余不足 24 小时）主动 `AutoAuth` 保活与原生恢复；独立扫码的 QQ 浏览器账号在持有既有原生会话时后台同步维护热备 `AutoAuth` 轮换（热备失败不误判活跃 OAuth 账号过期），降低 OAuth 令牌失效后直接掉线的概率；
+  - 多渠道编队（Fleet）故障转移与上游错误诊断补齐 `*qbbrowser.TokenRejectedError`（`qbbrowser_login_buffer`）及 `qbbrowser_wx_refresh` 阶段映射；
+  - 加固 `PBProxy`（`WXAuth`/`RefreshToken`）与 `GetWxLoginBuffer` 请求头（补齐 `User-Agent`、`pb: 1`、`is_auth: 1`），并兼容 `RefreshToken` 响应省略 `openid` 字段时保留既有绑定身份。
+
+## v0.3.20 - 2026-12-11
+
+- 修复原生 `AutoAuth (cmd 3198)` 多节点拨号成功并取消单次拨号子上下文时，连带关闭已建立的 MMTLS 连接并导致 `sendApp` 触发 `context canceled` 的回归问题：在拨号成功切换到主会话前通过 `rebindContext` 将 MMTLS 客户端与底层连接超时监控重新绑定到外层会话上下文，避免中断保活请求。
+
+## v0.3.19 - 2026-12-11
+
+- 修复腾讯手游助手（`gameassist`）凭据刷新与换票协议偏差：`/v3/syzs_refresh_token`、`/v3/syzs_check_login` 与 `/v3/get_user_info` 改为官方 `syzslogin` 业务与签名密钥；`login_buffer` 换取对齐官方 `/v3/syzs_get_wx_login_buffer_auth`（`syzslogin_auth`、`user_type=1`，兼容 `extInfo.listS` 与 `ext_info.list_s`）；统一将回调和请求中的 `loginType` 归一化为大写 `"WX"`。
+- 修复雷电模拟器（`ldplayer`）与 `session_only` 原生会话保活机制（关联 #188、#191）：
+  - `alive` 状态的雷电账号在缓存会话过期或应用层 `-14` 时优先走原生 `AutoAuth (cmd 3198)` 恢复，不再重放已消费的一次性票据触发 `-10` 降级与 409；
+  - 后台保活循环新增按 18 小时周期（或 PSK 剩余不足 24 小时）主动轮换 `ldplayer` 与持有效密钥的 `session_only` 账号（跳过短租期 `api` 动态代理，避免在编队中长期闲置导致 `AutoAuthKey` 过期 `-13`）；
+  - 扫码确认 `PrepareSession` 改为直接执行全新 `ManualAuth`，`AutoAuth` 支持在消费轮换密钥前按最多 3 个 LongLink 节点拨号容错。
+- 修复 `/wx/h5code` 与 `/wx/oauth` 在未发出 H5 请求前因旧 `login_buffer` 触发 `ManualAuth -10` 时直接返回 502 的问题（#178）：在确认未发生 `H5AuthorizationAttemptError` 时仅重拉一次 `login_buffer` 重试，不触碰 OAuth 凭据或账号状态；已发出 H5 授权请求后的失败继续严格禁止重放。
+- 修复青龙「全部脚本」漏掉本仓库 `_main/scripts` 目录中的定时任务（#193）。兼容旧目录配置，按任务的实际路径创建托管任务。
+- 太平洋碳普惠脚本在商家登录缺少密钥或加密响应时显示明确错误（#192），登录失败日志及任务通知省略商家登录响应内容。
+
 ## v0.3.18 - 2026-12-09
 
 - 收紧内置接口文档访问范围（#184）。`/openapi.json`、`/docs` 及 Swagger 资源仅对有有效网页登录会话的用户开放，其他请求返回 404。文档响应禁止缓存，本机免登录模式隐藏文档入口。协议、健康检查与控制面集成沿用各自的访问规则。
