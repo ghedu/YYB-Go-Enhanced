@@ -58,6 +58,19 @@ CREATE TABLE IF NOT EXISTS account_owners (
     CONSTRAINT fk_account_owners_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     INDEX idx_account_owners_user (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS oauth_links (
+    provider VARCHAR(32) NOT NULL,
+    openid VARCHAR(191) NOT NULL,
+    user_id BIGINT NOT NULL,
+    nickname VARCHAR(255) NOT NULL DEFAULT '',
+    avatar TEXT NOT NULL DEFAULT '',
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (provider, openid),
+    CONSTRAINT fk_oauth_links_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_oauth_links_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 `
 
 const sqliteSchema = `
@@ -99,6 +112,18 @@ CREATE TABLE IF NOT EXISTS account_owners (
     claimed_at DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_account_owners_user ON account_owners(user_id);
+
+CREATE TABLE IF NOT EXISTS oauth_links (
+    provider TEXT NOT NULL,
+    openid TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    nickname TEXT NOT NULL DEFAULT '',
+    avatar TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (provider, openid)
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_links_user ON oauth_links(user_id);
 `
 
 var ErrInvalidCredentials = errors.New("用户名或密码错误")

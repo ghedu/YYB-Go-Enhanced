@@ -67,6 +67,9 @@ type Config struct {
 	AdminUser       string
 	AdminPassword   string
 	CookieSecure    bool
+	QQAppID         string
+	QQAppKey        string
+	QQRedirectURI   string
 	EnablePCLogin   bool
 	SessionDuration time.Duration
 
@@ -482,8 +485,14 @@ func (a *App) Handler() http.Handler {
 	router.Any("/account-link/:token", gin.WrapF(a.handleAccountLinkPage))
 	router.Any("/account-link/:token/*path", gin.WrapF(a.handleAccountLink))
 
+	router.GET("/api/qq-status", gin.WrapF(a.handleQQStatus))
+	router.GET("/auth/qq", gin.WrapF(a.handleQQLogin))
+	router.GET("/auth/qq/callback", gin.WrapF(a.handleQQCallback))
+
 	router.Use(a.requireBrowserSession())
 	router.Any("/settings", gin.WrapF(a.handleSettingsPage))
+	router.GET("/api/auth/oauth-links", gin.WrapF(a.handleOAuthLinks))
+	router.POST("/api/auth/qq/unlink", gin.WrapF(a.handleQQUnlink))
 	router.Any("/users", gin.WrapF(a.handleUsersPage))
 	router.Any("/api/auth/me", gin.WrapF(a.handleAuthMe))
 	router.GET("/api/version", gin.WrapF(a.handleVersion))

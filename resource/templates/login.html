@@ -18,6 +18,7 @@
       <div class="form-error" id="error" role="alert"></div>
       <button class="btn primary" id="submit" type="submit">登录</button>
     </form>
+    <div class="field" id="qqLoginWrap" hidden><a class="btn secondary" id="qqLogin" href="/auth/qq">使用 QQ 登录</a></div>
     <p class="auth-foot" id="registerLink"><a href="/register">创建用户账号</a></p>
   </div></section>
   <section class="auth-context"><div class="context-inner"><div class="context-kicker">Self-hosted operations</div><h2>账号、协议和任务都在一个受控入口中。</h2><p>登录后可按权限管理微信账号、面板连接和脚本运行。协议接口继续为青龙等自动化调用方独立提供。</p></div></section>
@@ -26,7 +27,9 @@
 const $=id=>document.getElementById(id);
 document.querySelector('.reveal').onclick=e=>{const p=$('password'),show=p.type==='password';p.type=show?'text':'password';e.currentTarget.setAttribute('aria-label',show?'隐藏密码':'显示密码')};
 $('form').onsubmit=async e=>{e.preventDefault();$('error').textContent='';$('submit').disabled=true;try{const params=new URLSearchParams(location.search),response=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('username').value,password:$('password').value,next:params.get('next')||'/'})}),json=await response.json();if(!response.ok||json.code!==0)throw new Error(json.msg||'登录失败');location.href=json.data.next||'/'}catch(error){$('error').textContent=error.message;$('submit').disabled=false}};
-if(new URLSearchParams(location.search).get('registration')==='disabled'){$('error').textContent='管理员已关闭新用户注册';$('registerLink').hidden=true}
+if(new URLSearchParams(location.search).get('registration')==='disabled'){$('error').textContent='管理员已关闭新用户注册';$('registerLink').hidden=true};
+if(new URLSearchParams(location.search).get('qq')==='unbound'){$('error').textContent='该 QQ 尚未绑定账号，请先使用账号登录，再到个人设置绑定 QQ'}
+fetch('/api/qq-status').then(r=>r.json()).then(d=>{if(d.enabled)$('qqLoginWrap').hidden=false}).catch(()=>{})
 </script>
 </body>
 </html>

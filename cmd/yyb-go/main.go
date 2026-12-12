@@ -142,6 +142,9 @@ func main() {
 		AdminUser:         getEnvWithFallback("YYB_ADMIN_USER", "YYB_WEB_USER"),
 		AdminPassword:     getEnvWithFallback("YYB_ADMIN_PASSWORD", "YYB_WEB_PASSWORD"),
 		CookieSecure:      os.Getenv("YYB_COOKIE_SECURE") == "true",
+		QQAppID:           strings.TrimSpace(os.Getenv("YYB_QQ_APP_ID")),
+		QQAppKey:          strings.TrimSpace(os.Getenv("YYB_QQ_APP_KEY")),
+		QQRedirectURI:     strings.TrimSpace(os.Getenv("YYB_QQ_REDIRECT_URI")),
 		EnablePCLogin:     strings.EqualFold(strings.TrimSpace(os.Getenv("YYB_ENABLE_PC_LOGIN")), "true"),
 
 		// Accounts with a script push channel are notified there by default.
